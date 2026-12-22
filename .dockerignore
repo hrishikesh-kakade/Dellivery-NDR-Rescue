@@ -1,0 +1,8 @@
+.git
+sandbox_out
+data
+**/node_modules
+**/dist
+**/__pycache__
+.env
+.env.*
