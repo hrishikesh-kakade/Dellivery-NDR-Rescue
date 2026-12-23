@@ -1,6 +1,6 @@
 # Phase 1 report (updated 23 Dec 2026)
 
-Status: **NOT complete**: the Docker build and the deploy are NOT RUN.
+Status: **complete**. Deployed by you; you reported /health and /ready working (not checked by me).
 
 ## What was built, in plain words
 We asked the real TMS how it behaves before designing around it. A repeated write with the
@@ -32,7 +32,9 @@ yet except the check script.
 | Server: /health, /ready, / | PASSED |
 | Frontend build | PASSED |
 | Page rendered in a browser | NOT RUN |
-| Docker build, compose, deploy | NOT RUN (no Docker daemon here) |
+| Docker build and deploy on Render | PASSED (reported by you, 23 Dec) |
+| docker compose locally | NOT RUN |
+| Keep-awake monitor | NOT CONFIRMED |
 
 ```
 4 passed, 1 warning in 1.23s
@@ -60,6 +62,16 @@ Deploy: docs/deploy.md.
 7. Action reference inside reattempt note and rto reason.
 8. Eval request budget 25 s, TMS timeout 8 s, poll cycle 15 min.
 9. Free hosting (Render + Neon) with a keep-awake ping, and a worker that stays quiet when idle.
+
+10. Schema review: the five refinements and indexes, except operators stay global (unique
+    username). Keep one live re-attempt per (tenant_id, awb) and one live action per
+    (case_id, type, body_hash). jobs and events get nullable case_id and tenant_id.
+11. Case review: an operator may release NEEDS_OPS to the AI, but not while an action is
+    PENDING, IN_FLIGHT or UNKNOWN, nor for an opted-out customer. STOP and verification still
+    work in NEEDS_OPS. Operator resolution needs a TMS check or note. An expired proposal
+    returns to AWAITING_CUSTOMER.
+
+Items 10 and 11 override architecture.md where they differ; Phase 2 updates that file.
 
 ## Known limits and assumptions
 Deduplication proven only within seconds; retention unknown. Courier app behaviour on a

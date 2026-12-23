@@ -1,6 +1,7 @@
 # Architecture
 
-Status: design for approval. Only the skeleton exists in code.
+Status: approved. TMS integration (ingestion, executor, worker) is built (Phase 2); orchestrator,
+interpreter, playbooks, chat and console are not.
 
 ## Components
 ```mermaid
@@ -54,18 +55,28 @@ constraints, not on in-memory locks.
 | cases | id, tenant_id, ndr_id, awb, brand, reason_code, attempt_no, attempted_at, language, script, city, customer_name*, phone*, phone_hash, address*, state, close_reason, pending_proposal (json), control_mode (ai/human), reminder_count, version | unique (tenant_id, ndr_id); one open case per (tenant_id, awb) |
 | messages | id, case_id, direction, author, text*, dedupe_key, queued_at, sent_at, opened_at | unique dedupe_key |
 | actions | id, case_id, tenant_id, awb, proposal_id, type, body*, body_hash, idempotency_key, state, attempts, lease_until, lease_generation, result, created_at | unique (case_id, proposal_id); unique idempotency_key; one live per (case_id, type, body_hash); one live reattempt per (tenant_id, awb) |
-| jobs | id, type, dedupe_key, payload, status, run_at, lease_until, lease_generation, attempts, last_error | unique dedupe_key |
-| events | id, case_id, type, data (no PII), actor, at | append only |
+| jobs | id, type, dedupe_key, payload, status, run_at, lease_until, lease_generation, attempts, last_error, tenant_id, case_id, action_id | unique dedupe_key |
+| events | id, tenant_id, case_id, type, data (no PII), actor, at | append only (trigger) |
 | opt_outs | tenant_id, phone_hash, created_at | unique pair |
 | brand_config | tenant_id, brand, tone, allowed_actions, languages, paused | unique pair |
 | chat_links | token_hash, case_id, expires_at | |
-| operators | id, username, password_hash | unique username |
+| operators | id, username, password_hash | unique username (global, not per tenant) |
 | settings | key, value (global kill switch) | |
 
 "Live" means PENDING, IN_FLIGHT, ACKNOWLEDGED or UNKNOWN, plus VERIFIED for the
-body-hash rule (a repeated yes must find the finished action).
+body-hash rule (a repeated yes must find the finished action). The body hash leaves out the
+reattempt note and rto reason, which carry the action reference.
+
+Composite foreign keys keep a job, event or action inside its case's tenant. Indexes:
+cases(tenant_id,state), cases(tenant_id,awb), actions(case_id,state), jobs(status,run_at),
+jobs(lease_until), events(case_id,at), messages(case_id,queued_at). Alembic owns the schema.
 
 ## State machines
+
+Operators may release a NEEDS_OPS case to the AI, but not while an action is PENDING,
+IN_FLIGHT, ACKNOWLEDGED or UNKNOWN, nor for an opted-out customer. STOP and verification
+still work in NEEDS_OPS. Operator resolution needs a note or TMS check, with the operator's
+identity. An expired proposal returns to AWAITING_CUSTOMER.
 
 ### Case
 ```mermaid
@@ -144,6 +155,10 @@ read it; we never derive case state from a list omission.
    promises no date, and the case is flagged "no attempt booked".
 7. The TMS accepts a same-day slot that has passed, so our policy rejects it.
 8. The agent never changes a booked reattempt; it hands to ops. An operator may, knowing it replaces.
+
+9. An IN_FLIGHT action older than 6 hours is read, never resent. UNKNOWN actions are
+   re-read by a reconcile job and can only move to VERIFIED automatically.
+10. A rejected resend is FAILED only after a successful GET shows nothing was applied.
 
 ## Ingestion
 - Poll `status=open` until next_page is null; 2,004 rows at 50 is 41 calls, default cycle

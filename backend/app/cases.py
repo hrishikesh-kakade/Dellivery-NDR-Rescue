@@ -1,0 +1,88 @@
+"""Case state machine. Every change bumps the version and leaves an event."""
+from psycopg.types.json import Jsonb
+
+from .store import add_event, is_opted_out
+
+OPEN_STATES = ("NEW", "AWAITING_CUSTOMER", "AWAITING_CONFIRMATION", "ACTION_PENDING",
+               "NEEDS_OPS")
+TRANSITIONS = {
+    "NEW": {"AWAITING_CUSTOMER", "CLOSED", "NEEDS_OPS"},
+    "AWAITING_CUSTOMER": {"AWAITING_CONFIRMATION", "NEEDS_OPS", "CLOSED"},
+    "AWAITING_CONFIRMATION": {"ACTION_PENDING", "AWAITING_CUSTOMER", "NEEDS_OPS", "CLOSED"},
+    "ACTION_PENDING": {"RESOLVED", "NEEDS_OPS", "CLOSED"},
+    "NEEDS_OPS": {"AWAITING_CUSTOMER", "RESOLVED", "CLOSED"},
+    "RESOLVED": set(),
+    "CLOSED": set(),
+}
+
+
+class NotAllowed(Exception):
+    pass
+
+
+def lock_case(conn, tenant_id, case_id) -> dict:
+    case = conn.execute("SELECT * FROM cases WHERE id=%s AND tenant_id=%s FOR UPDATE",
+                        (case_id, tenant_id)).fetchone()
+    if not case:
+        raise NotAllowed("no such case")
+    return case
+
+
+def transition(conn, case: dict, to: str, *, actor="system", close_reason=None, note=None):
+    """`case` must have been locked with lock_case in this transaction."""
+    if to not in TRANSITIONS[case["state"]]:
+        raise NotAllowed(f"{case['state']} -> {to}")
+    if (to == "CLOSED") != (close_reason is not None):
+        raise NotAllowed("a close reason goes with CLOSED, and only with it")
+    updated = conn.execute(
+        "UPDATE cases SET state=%s, close_reason=%s, version=version+1,"
+        " pending_proposal = CASE WHEN %s = 'AWAITING_CONFIRMATION'"
+        " THEN pending_proposal END WHERE id=%s AND version=%s RETURNING *",
+        (to, close_reason, to, case["id"], case["version"])).fetchone()
+    if not updated:
+        raise NotAllowed("case changed underneath us")
+    add_event(conn, case["tenant_id"], case["id"], "case_state",
+              {"from": case["state"], "to": to, "reason": close_reason or note}, actor)
+    case.update(updated)
+    return case
+
+
+def propose(conn, case: dict, proposal_id: str, action_type: str, params: dict):
+    """Store what the customer is being asked to confirm. Replaces any earlier proposal."""
+    if case["state"] == "AWAITING_CUSTOMER":
+        transition(conn, case, "AWAITING_CONFIRMATION")
+    if case["state"] != "AWAITING_CONFIRMATION":
+        raise NotAllowed(f"cannot propose in {case['state']}")
+    proposal = {"id": proposal_id, "type": action_type, "params": params}
+    conn.execute("UPDATE cases SET pending_proposal=%s, version=version+1 WHERE id=%s",
+                 (Jsonb(proposal), case["id"]))
+    case.update(pending_proposal=proposal, version=case["version"] + 1)
+    # Parameters stay off the event: an address proposal is personal data.
+    add_event(conn, case["tenant_id"], case["id"], "proposed",
+              {"proposal_id": proposal_id, "type": action_type})
+
+
+def release_to_ai(db, tenant_id, case_id, operator: str):
+    """Operator hands a NEEDS_OPS case back. Refused while a write is unresolved."""
+    with db.tx() as conn:
+        case = lock_case(conn, tenant_id, case_id)
+        if case["state"] != "NEEDS_OPS":
+            raise NotAllowed("only a NEEDS_OPS case can be released")
+        if conn.execute("SELECT 1 FROM actions WHERE case_id=%s AND state IN"
+                        " ('PENDING','IN_FLIGHT','ACKNOWLEDGED','UNKNOWN')",
+                        (case_id,)).fetchone():
+            raise NotAllowed("an action is still unresolved")
+        if is_opted_out(conn, tenant_id, case["phone_hash"]):
+            raise NotAllowed("customer has opted out")
+        conn.execute("UPDATE cases SET control_mode='ai' WHERE id=%s", (case_id,))
+        transition(conn, case, "AWAITING_CUSTOMER", actor=f"operator:{operator}")
+
+
+def resolve_by_operator(db, tenant_id, case_id, operator: str, note_code: str):
+    if not operator or not note_code:
+        raise NotAllowed("operator and a note are required")
+    with db.tx() as conn:
+        case = lock_case(conn, tenant_id, case_id)
+        if case["state"] != "NEEDS_OPS":
+            raise NotAllowed("only a NEEDS_OPS case can be resolved by an operator")
+        transition(conn, case, "RESOLVED", actor=f"operator:{operator}", note=note_code)

@@ -14,6 +14,10 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql://ndr:ndr-local-only@db:5432/ndr
+      # From your .env; without the first two the agent stays off and only /health works.
+      APP_SECRET: ${APP_SECRET:-}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      DEMO_TMS_API_KEY: ${DEMO_TMS_API_KEY:-}
     ports: ["8000:8000"]
     depends_on:
       db:

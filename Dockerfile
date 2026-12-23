@@ -9,9 +9,12 @@ FROM python:3.13-slim
 WORKDIR /srv/backend
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
+COPY backend/alembic.ini ./
+COPY backend/migrations ./migrations
 COPY backend/app ./app
 COPY --from=ui /ui/dist ../frontend/dist
 RUN useradd --system app
 USER app
-# One instance only: the TMS rate limiter will live in memory.
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# One instance only: the TMS rate limiter lives in memory.
+# Migrations run here because Render's free tier has no pre-deploy step.
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
