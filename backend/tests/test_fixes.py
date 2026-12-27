@@ -91,10 +91,11 @@ def test_kill_switch_answers_and_keeps_the_proposal(app, world):  # noqa: F811
     say, _ = start(app[0], world)
     say("tomorrow evening")
     kill_switch(world, "on")
-    assert "cannot make changes" in say("yes")[0]
+    assert "Nothing is booked" in say("yes")[0]
     assert world.tms.posts() == [] and world.sql("SELECT * FROM actions") == []
     kill_switch(world, "off")
-    assert say("yes")[0].startswith("Done")
+    assert "with our team" in say("yes")[0]  # held for a person; never written by itself
+    assert world.tms.posts() == []
 
 
 def test_brand_pause_uses_real_spelling(app, world):  # noqa: F811
@@ -123,9 +124,11 @@ def test_operator_guards_on_unknown_write(app, world):  # noqa: F811
     assert post(f"/cases/{cid}/resolve", {"text": "called"}).status_code == 409
     check = post(f"/cases/{cid}/reconcile", {}).json()
     assert check["verified"] is False and "Still unproven" in check["message"]
-    ok = post(f"/cases/{cid}/resolve", {"text": "called", "confirm_unproven": True})
-    assert ok.status_code == 200
-    assert post(f"/cases/{cid}/release", {}).status_code == 409  # RESOLVED stays resolved
+    # An unproven write can no longer be resolved over, even with a full verification.
+    refused = post(f"/cases/{cid}/resolve", {"text": "called", "outcome": "other",
+                                             "verified_in_tms": True, "confirm_unproven": True})
+    assert refused.status_code == 409 and "unproven" in refused.json()["detail"]
+    assert world.sql("SELECT state FROM cases")[0]["state"] == "NEEDS_OPS"
 
 
 def test_console_overview_and_timeline(app, world):  # noqa: F811

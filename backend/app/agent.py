@@ -13,7 +13,7 @@ from datetime import date, timedelta
 
 from . import actions, cases, clock, jobs, nlu, policy
 from .reviews import NEEDS_REVIEW, OPEN_REVIEW
-from .store import add_event, is_opted_out, is_paused
+from .store import add_event, is_opted_out, is_paused, record_opt_out
 from .templates import LANGS, OPENING, render, show_date
 from .tms.client import TmsRejected, TmsUnavailable
 from .tms.limiter import CUSTOMER, POLL
@@ -53,14 +53,20 @@ class Agent:
         case["draft"] = token
 
     def post(self, case, text: str, *, author="agent", dedupe: str | None = None,
-             always: bool = False) -> str | None:
+             always: bool = False, manual: bool = False) -> str | None:
         """Lock the case, recheck that we may still speak, then insert."""
         with self.db.tx() as conn:
             current = cases.lock_case(conn, case["tenant_id"], case["id"])
+            opted_out = is_opted_out(conn, current["tenant_id"], current["phone_hash"])
+            if author == "human" and opted_out:
+                return None
             if author == "agent" and not always:
-                if (current["control_mode"] != "ai"
-                        or is_paused(conn, current["tenant_id"], current["brand"])
-                        or is_opted_out(conn, current["tenant_id"], current["phone_hash"])):
+                # AI off stops what the agent starts by itself, not rule replies to the customer.
+                silenced = not manual and (
+                    current["control_mode"] != "ai"
+                    or (not getattr(self._trace, "replying", False)
+                        and is_paused(conn, current["tenant_id"], current["brand"])))
+                if opted_out or silenced:
                     return None
             conn.execute(
                 "INSERT INTO messages (case_id, direction, author, text, dedupe_key, sent_at)"
@@ -97,9 +103,10 @@ class Agent:
             text += "\n" + render(key, "hi", name=name, brand=case["brand"])
         return text
 
-    def open(self, case) -> list[str]:
+    def open(self, case, *, manual: bool = False) -> list[str]:
         """Post the opening once and start the reminder clock."""
-        text = self.post(case, self.opening_text(case), dedupe=f"open:{case['id']}")
+        text = self.post(case, self.opening_text(case), dedupe=f"open:{case['id']}",
+                         manual=manual)
         if not text:
             return []
         if case["state"] == "NEW":
@@ -139,6 +146,8 @@ class Agent:
         except TmsUnavailable:
             raise jobs.Requeue(why="shipment unavailable") from None
         if shipment.get("opted_out"):
+            with self.db.tx() as conn:
+                record_opt_out(conn, case["tenant_id"], case["phone_hash"])
             return self._move(case, "CLOSED", close_reason="opted_out")
         if shipment.get("status") != "NDR" or shipment.get("next_attempt"):
             return self._move(case, "CLOSED", close_reason="shipment_closed")
@@ -171,8 +180,6 @@ class Agent:
         with self.db.tx() as conn:
             if is_opted_out(conn, case["tenant_id"], case["phone_hash"]):
                 return []  # STOP means nothing more, on any channel
-        if self._paused(case):
-            return [render("paused", self.lang(case))]
         if case["state"] == "AWAITING_CONFIRMATION":
             self._move(case, "AWAITING_CUSTOMER")
         self._save_draft(case, {})
@@ -180,7 +187,7 @@ class Agent:
             if case["state"] == "NEW":
                 self._move(case, "AWAITING_CUSTOMER")
             text = self.opening_text(case)
-            self.post(case, text, dedupe=f"open:{case['id']}")
+            self.post(case, text, dedupe=f"open:{case['id']}", manual=True)
             return [text]
         return [render("handoff", self.lang(case))]
 
@@ -193,10 +200,12 @@ class Agent:
                 case = self.case(case_id)
                 before = case["state"]
                 self._trace.data = {"llm": "not_needed"}
+                self._trace.replying = True
                 replies = self._handle(case, (text or "").strip()[:1000], message_id)
                 self._record_turn(case, before, replies)
                 return replies
             finally:
+                self._trace.replying = False
                 self.active.pop(str(case_id), None)
 
     def _note(self, **facts):
@@ -244,9 +253,6 @@ class Agent:
         if (nlu.wants_cod(text) and case["state"] != "CLOSED" and not nlu.claims_paid(text)
                 and "prepaid" in self._verified(case)):
             return self._reverse_payment(case)
-        if self._paused(case):  # a fixed notice; nothing is read, proposed or written
-            sent = self.post(case, render("paused", self.lang(case)), always=True)
-            return [sent]
         if case["state"] == "NEW":
             self._move(case, "AWAITING_CUSTOMER")
         return self._converse(case, text, abusive)
@@ -399,6 +405,9 @@ class Agent:
             self._move(case, "CLOSED", close_reason="abuse")
             sent = self.post(case, render("abuse", self.lang(case)))
             return [sent] if sent else []
+        if (nlu.asks_status(text) and state != "CLOSED"
+                and not (day or slot or found or beyond or rejected)):
+            return self._status(case)
         if state == "ACTION_PENDING":
             return self.say(case, "checking")
         if state == "RESOLVED":
@@ -407,6 +416,8 @@ class Agent:
                 return replies
             state = case["state"]
         if state == "NEEDS_OPS":
+            if self._paused(case):
+                return self._collect_for_ops(case, text, draft, day, slot)
             return self.say(case, "with_team")
         if state == "CLOSED":
             return []
@@ -536,8 +547,67 @@ class Agent:
             return self.say(case, "not_then", days=days)
         return self.say(case, "ask_date", days=days)
 
+    def _status(self, case) -> list[str]:
+        """Answer from the TMS, never from what the chat hoped would happen."""
+        try:
+            shipment = self.client_for(case["tenant_id"]).get_shipment(
+                case["awb"], priority=CUSTOMER, deadline=time.monotonic() + 10)
+        except (TmsUnavailable, TmsRejected):
+            return self.say(case, "status_unknown")
+        booked = shipment.get("next_attempt") or {}
+        if booked.get("date") and booked.get("slot") in policy.CUTOFF:
+            return self.say(case, "status_booked", date=show_date(_iso(booked["date"])),
+                            slot=booked["slot"])
+        return self.say(case, "status_none")
+
+    def _collect_for_ops(self, case, text, draft, day, slot) -> list[str]:
+        """AI off and already with ops: still take a day and time, confirmed, for a person."""
+        with self.db.tx() as conn:
+            if "reattempt" not in policy.allowed(conn, case):
+                return self.say(case, "with_team")
+        asked = draft.get("ask")
+        if asked and nlu.is_yes(text):
+            return self._hold(case, asked)
+        if asked and nlu.is_no(text):
+            self._save_draft(case, {k: v for k, v in draft.items()
+                                    if k not in ("ask", "day", "slot")})
+            return self.say(case, "cancelled")
+        if not (day or slot):
+            return self.say(case, "with_team")
+        day, slot = day or _iso(draft.get("day")), slot or draft.get("slot")
+        rest = {k: v for k, v in draft.items() if k not in ("ask", "confirmed")}
+        self._save_draft(case, {**rest, "day": day.isoformat() if day else None, "slot": slot})
+        days = ", ".join(show_date(d) for d in policy.valid_days())
+        if not day:
+            return self.say(case, "ask_day", slot=slot, days=days)
+        if (slot and not policy.slot_ok(day, slot)) or day not in policy.valid_days():
+            return self.say(case, "day_refused", date=show_date(day), days=days)
+        if not slot:
+            return self.say(case, "ask_time", date=show_date(day))
+        asked = {"id": str(uuid.uuid4()), "type": "reattempt",
+                 "params": {"date": day.isoformat(), "slot": slot}}
+        self._save_draft(case, {**rest, "day": day.isoformat(), "slot": slot, "ask": asked})
+        return self.say(case, "confirm_reattempt", date=show_date(day), slot=slot)
+
+    def _hold(self, case, proposal: dict) -> list[str]:
+        """The customer said yes while AI is off: keep it for an operator. Nothing is written."""
+        keep = {k: v for k, v in self.draft(case).items() if k != "ask"}
+        self._save_draft(case, {**keep, "confirmed": proposal})
+        data = {"type": proposal["type"], "proposal_id": proposal["id"]}
+        if proposal["type"] == "reattempt":
+            data.update(date=proposal["params"]["date"], slot=proposal["params"]["slot"])
+        with self.db.tx() as conn:
+            add_event(conn, case["tenant_id"], case["id"], "customer_confirmed", data)
+        self._move(case, "NEEDS_OPS", note="customer_confirmed_while_ai_off")
+        return self.say(case, "held")
+
+    def forget_confirmed(self, case):
+        draft = self.draft(case)
+        if draft.pop("confirmed", None):
+            self._save_draft(case, draft)
+
     def _ask_model(self, case, text, draft=None) -> dict | None:
-        if not self.llm.enabled:
+        if not self.llm.enabled or self._paused(case):
             self._note(llm="off")
             return None
         now = clock.now()
@@ -685,6 +755,7 @@ class Agent:
         return self.say(case, "redirect")
 
     def _propose(self, case, action_type, params, template, **shown) -> list[str]:
+        self.forget_confirmed(case)  # a new request replaces an older confirmed one
         with self.db.tx() as conn:
             locked = cases.lock_case(conn, case["tenant_id"], case["id"])
             cases.propose(conn, locked, str(uuid.uuid4()), action_type, params)
@@ -699,6 +770,8 @@ class Agent:
             self._move(case, "AWAITING_CUSTOMER")  # the proposal went stale
             return self.say(case, "ask_date",
                             days=", ".join(show_date(d) for d in policy.valid_days()))
+        if self._paused(case):
+            return self._hold(case, proposal)
         try:
             action = actions.confirm(self.db, self.crypto, case["tenant_id"], case["id"],
                                      proposal["id"])

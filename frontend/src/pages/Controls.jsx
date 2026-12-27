@@ -18,7 +18,7 @@ function KillSwitch({ info, reload, updated, after }) {
       <Switch size="lg" color="teal" checked={!paused} label={paused ? 'AI is paused' : 'AI is switched on'}
         onChange={() => (paused ? pause({ on: false }, 'AI resumed') : setAsking(true))} />
       <Alert mt="sm" variant="light" color={paused ? 'orange' : info.ai.status === 'error' ? 'red' : 'blue'}>
-        {paused ? 'No AI messages or TMS writes. Customers who write get a short notice. Operators can still work.'
+        {paused ? 'No model calls and no automatic messages or TMS writes. Customers still get rule-based replies; confirmed requests wait for an operator.'
           : `The AI is answering customers. Switching it off stops AI messages and TMS writes.${info.ai.status === 'error' ? ` Problem: ${info.ai.detail}.` : ''}`}
       </Alert>
       <Text size="xs" c="dimmed" mt="xs">{updated ? `Last changed ${when(updated.at)} by ${updated.by}` : 'Never changed'}</Text>

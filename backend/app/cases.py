@@ -1,14 +1,15 @@
 """Case state machine. Every change bumps the version and leaves an event."""
 from psycopg.types.json import Jsonb
 
-from .store import add_event, is_opted_out
+from .store import add_event, is_opted_out, is_paused
 
 OPEN_STATES = ("NEW", "AWAITING_CUSTOMER", "AWAITING_CONFIRMATION", "ACTION_PENDING",
                "NEEDS_OPS")
 TRANSITIONS = {
-    "NEW": {"AWAITING_CUSTOMER", "CLOSED", "NEEDS_OPS"},
-    "AWAITING_CUSTOMER": {"AWAITING_CONFIRMATION", "NEEDS_OPS", "CLOSED"},
-    "AWAITING_CONFIRMATION": {"ACTION_PENDING", "AWAITING_CUSTOMER", "NEEDS_OPS", "CLOSED"},
+    "NEW": {"AWAITING_CUSTOMER", "CLOSED", "NEEDS_OPS", "RESOLVED"},
+    "AWAITING_CUSTOMER": {"AWAITING_CONFIRMATION", "NEEDS_OPS", "CLOSED", "RESOLVED"},
+    "AWAITING_CONFIRMATION": {"ACTION_PENDING", "AWAITING_CUSTOMER", "NEEDS_OPS", "CLOSED",
+                              "RESOLVED"},
     "ACTION_PENDING": {"RESOLVED", "NEEDS_OPS", "CLOSED"},
     "NEEDS_OPS": {"AWAITING_CUSTOMER", "RESOLVED", "CLOSED"},
     # Back again only for: delivery still to book after a payment switch, TEAM, or an operator.
@@ -19,6 +20,11 @@ TRANSITIONS = {
 
 class NotAllowed(Exception):
     pass
+
+
+# ACTION_PENDING is left out: a write is on its way.
+RESOLVABLE = ("NEW", "AWAITING_CUSTOMER", "AWAITING_CONFIRMATION", "NEEDS_OPS")
+AI_OFF = "AI is currently disabled. Enable AI in Controls before releasing this case."
 
 
 def lock_case(conn, tenant_id, case_id) -> dict:
@@ -69,6 +75,8 @@ def release_to_ai(db, tenant_id, case_id, operator: str):
         case = lock_case(conn, tenant_id, case_id)
         if case["state"] != "NEEDS_OPS":
             raise NotAllowed("only a NEEDS_OPS case can be released")
+        if is_paused(conn, tenant_id, case["brand"]):
+            raise NotAllowed(AI_OFF)
         if conn.execute("SELECT 1 FROM actions WHERE case_id=%s AND state IN"
                         " ('PENDING','IN_FLIGHT','ACKNOWLEDGED','UNKNOWN')",
                         (case_id,)).fetchone():
@@ -79,13 +87,27 @@ def release_to_ai(db, tenant_id, case_id, operator: str):
         transition(conn, case, "AWAITING_CUSTOMER", actor=f"operator:{operator}")
 
 
-def resolve_by_operator(db, tenant_id, case_id, operator: str, note_code: str):
-    if not operator or not note_code:
-        raise NotAllowed("operator and a note are required")
+def check_resolvable(conn, case: dict):
+    if case["state"] not in RESOLVABLE:
+        raise NotAllowed(f"a case in {case['state']} cannot be resolved by an operator")
+    if is_opted_out(conn, case["tenant_id"], case["phone_hash"]):
+        raise NotAllowed("this phone number has opted out; the case cannot be resolved")
+    if conn.execute("SELECT 1 FROM actions WHERE case_id=%s AND state IN"
+                    " ('PENDING','IN_FLIGHT','ACKNOWLEDGED','UNKNOWN')",
+                    (case["id"],)).fetchone():
+        raise NotAllowed("a TMS write is still pending or unproven: re-check it first")
+
+
+def resolve_by_operator(db, tenant_id, case_id, operator: str, note_code: str,
+                        verification: dict):
+    """`verification` is what the app itself read from the TMS. Nothing is written there."""
+    if not operator or not note_code or not verification:
+        raise NotAllowed("operator, a note and a TMS verification are required")
     with db.tx() as conn:
         case = lock_case(conn, tenant_id, case_id)
-        if case["state"] != "NEEDS_OPS":
-            raise NotAllowed("only a NEEDS_OPS case can be resolved by an operator")
+        check_resolvable(conn, case)
+        add_event(conn, tenant_id, case_id, "tms_verification", verification,
+                  f"operator:{operator}")
         transition(conn, case, "RESOLVED", actor=f"operator:{operator}", note=note_code)
 
 

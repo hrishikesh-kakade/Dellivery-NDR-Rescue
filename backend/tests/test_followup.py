@@ -145,7 +145,8 @@ def test_kill_switch_with_a_pending_proposal(app, world):
     kill_switch(world, "on")
     assert say("yes") and world.tms.posts() == []
     kill_switch(world, "off")
-    assert say("yes")[0].startswith("Done") and len(world.tms.posts("reattempt")) == 1
+    # The confirmed request now waits for an operator: switching AI on never writes it.
+    assert "with our team" in say("yes")[0] and world.tms.posts() == []
 
 
 def test_repeated_delivery_of_a_message_acts_once(app, world):

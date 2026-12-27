@@ -335,6 +335,7 @@ HUMAN = (r"(talk|speak|connect|transfer)( me)? (to|with) (a |an |your |the )?(hu
          "किसी से बात", r"ஒருவரிடம் பேச")
 HELP = (r"(?<![a-z])(need|want) (some |your )?(help|support)", r"help me", r"(call|phone|ring) me",
         r"(some ?one|any ?one) .{0,12}(call|help)", r"(connect|contact) .{0,10}support",
+        r"who (do|should|can) (i|we) (contact|call|talk to|speak to|speak with)",
         r"(madad|help) (chahiye|karo|venum)", "मदद", "உதவி")
 CASH = (r"(?<![a-z])(cod|cash)(?![a-z])", "कैश", "नकद", "ரொக்க", "கேஷ்")
 ADDRESS_CHANGE = (r"(change|update|correct|wrong|new) .{0,15}address",
@@ -424,6 +425,19 @@ def wants_help(text: str) -> bool:
     """Asks for support in other words: they are told about TEAM, nothing is escalated."""
     low = norm(text)
     return low in ("agent", "human", "help", "support") or has(low, *HUMAN, *HELP)
+
+
+STATUS = (r"when (do|will|can|would|is|are|shall) .{0,25}(deliver|delivery|delivered|order|parcel|"
+          r"package|receive|arrive|get it)", r"where( s| is)? (is )?my (order|parcel|package|delivery)",
+          r"(delivery|order|parcel|shipment) status", r"status of (my )?(order|delivery|parcel)",
+          r"(order|parcel|delivery) kab", r"kab (aayega|aaega|ayega|milega|aaegi|aayegi)",
+          r"(order|parcel) kahan", "कब आएगा", "कब मिलेगा", "எப்போது வரும்", "எப்போ வரும்",
+          r"eppo (varum|kidaikkum)")
+
+
+def asks_status(text: str) -> bool:
+    low = norm(text)
+    return low in ("delivery", "order", "status", "my order", "my delivery") or has(low, *STATUS)
 
 
 def wants_cod(text: str) -> bool:

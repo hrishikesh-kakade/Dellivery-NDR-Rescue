@@ -39,9 +39,10 @@ class Worker:
         while True:
             with self.db.tx() as conn:
                 row = conn.execute(
-                    "SELECT a.state, a.tenant_id, c.brand FROM actions a JOIN cases c"
-                    " ON c.id=a.case_id WHERE a.id=%s", (action_id,)).fetchone()
-                paused = is_paused(conn, row["tenant_id"], row["brand"])
+                    "SELECT a.state, a.tenant_id, a.proposal_id, c.brand FROM actions a"
+                    " JOIN cases c ON c.id=a.case_id WHERE a.id=%s", (action_id,)).fetchone()
+                paused = (not row["proposal_id"].startswith("op:")
+                          and is_paused(conn, row["tenant_id"], row["brand"]))
             state = row["state"]
             if state in ("VERIFIED", "FAILED", "UNKNOWN") or paused:
                 return state
