@@ -1,4 +1,4 @@
-import { Alert, Badge, Button, Checkbox, Code, CopyButton, Group, Modal, Skeleton, Stack, Table, Tabs, Text, Textarea, Timeline, Tooltip } from '@mantine/core'
+import { Alert, Badge, Button, Checkbox, Code, CopyButton, Group, Modal, Select, Skeleton, Stack, Table, Tabs, Text, TextInput, Textarea, Timeline, Tooltip } from '@mantine/core'
 import { useState } from 'react'
 import { call, fail, toast, useApi } from '../api'
 import { Composer, Messages } from '../conversation'
@@ -6,6 +6,27 @@ import { CLOSE_REASONS, Empty, Handler, labelOf, Problem, State, when, words } f
 
 const OPEN = ['NEW', 'AWAITING_CUSTOMER', 'AWAITING_CONFIRMATION', 'ACTION_PENDING', 'NEEDS_OPS']
 const UNPROVEN = ['PENDING', 'IN_FLIGHT', 'ACKNOWLEDGED', 'UNKNOWN']
+
+const RESOLVABLE = ['NEW', 'AWAITING_CUSTOMER', 'AWAITING_CONFIRMATION', 'NEEDS_OPS']
+const OUTCOMES = [
+  { value: 'reattempt_booked', label: 'Delivery re-attempt booked in TMS' },
+  { value: 'address_corrected', label: 'Address corrected in TMS' },
+  { value: 'prepaid_switched', label: 'Switched to prepaid in TMS' },
+  { value: 'return_confirmed', label: 'Return (RTO) confirmed in TMS' },
+  { value: 'customer_contacted', label: 'Customer contacted and issue resolved' },
+  { value: 'issue_resolved', label: 'Customer issue resolved' },
+  { value: 'other', label: 'Other' },
+]
+const PROOF = {
+  reattempt_booked: 'The TMS must show a booking on exactly this date and slot.',
+  address_corrected: 'The TMS address must differ from the failed attempt.',
+  prepaid_switched: 'The TMS must show prepaid pending.',
+  return_confirmed: 'The TMS must show the return as confirmed.',
+}
+const CONTACTS = [{ value: 'phone', label: 'Phone call' }, { value: 'chat', label: 'Chat' }, { value: 'email', label: 'Email' }, { value: 'in_person', label: 'In person' }]
+const SLOTS = [{ value: 'morning', label: 'Morning' }, { value: 'afternoon', label: 'Afternoon' }, { value: 'evening', label: 'Evening' }]
+const ORIGIN = { agent: 'Agent (automatic)', operator: 'Operator', customer_stop: 'Customer STOP' }
+const BLANK = { outcome: null, date: '', slot: null, contact: null, reference: '', verified: false }
 
 const MODEL = { not_needed: 'rules were enough', off: 'no model configured', ok: 'model used', failed: 'model failed, rules used' }
 const understood = (d) => [
@@ -27,11 +48,14 @@ export default function CaseDetail({ id, onChange }) {
   const [busy, setBusy] = useState('')
   const [resolving, setResolving] = useState(false)
   const [note, setNote] = useState('')
-  const [checked, setChecked] = useState(false)
+  const [form, setForm] = useState(BLANK)
   const [changing, setChanging] = useState('') // 'reopen' or 'close' for a resolved case
 
   if (!detail.data) return detail.error ? <Problem error={detail.error} /> : <Skeleton h={400} />
   const { case: c, messages, actions, events } = detail.data
+  const { ai_off: aiOff, phone_opted_out: blocked, confirmed_request: confirmed } = detail.data
+  const set = (key) => (value) => setForm((f) => ({ ...f, [key]: value }))
+  const verifications = events.filter((e) => e.type === 'tms_verification')
   const unproven = actions.some((a) => UNPROVEN.includes(a.state))
   const unknown = actions.some((a) => a.state === 'UNKNOWN')
   const open = OPEN.includes(c.state)
@@ -60,9 +84,17 @@ export default function CaseDetail({ id, onChange }) {
     call(`/console/cases/${id}?shipment=true`).then((d) => { setTms(d.shipment); detail.reload() }).catch(fail).finally(() => setBusy(''))
   }
   const resolve = async () => {
-    if (await act('resolve', { text: note, confirm_unproven: checked }, 'Case resolved')) setResolving(false)
+    const body = { text: note, outcome: form.outcome, verified_in_tms: form.verified, reference: form.reference,
+      date: form.date || '', slot: form.slot || '', contact: form.contact || '' }
+    if (await act('resolve', body, 'Case resolved')) setResolving(false)
   }
-  const releaseWhy = !open ? `The case is ${words(c.state)}.` : unproven ? 'A TMS write is still unproven.'
+  const formReady = form.outcome && form.verified && note.trim()
+    && (form.outcome !== 'reattempt_booked' || (form.date && form.slot))
+    && (form.outcome !== 'customer_contacted' || form.contact)
+  const resolveWhy = !RESOLVABLE.includes(c.state) ? `A ${words(c.state)} case cannot be resolved.`
+    : blocked ? 'This number opted out (STOP).' : unproven ? 'A TMS write is pending or unproven. Re-check it first.' : ''
+  const releaseWhy = aiOff ? 'AI is currently disabled. Enable AI in Controls before releasing this case.'
+    : blocked ? 'This number opted out (STOP).' : !open ? `The case is ${words(c.state)}.` : unproven ? 'A TMS write is still unproven.'
     : c.state !== 'NEEDS_OPS' && c.control_mode === 'ai' ? 'The AI already has this case.' : ''
 
   return (
@@ -80,6 +112,14 @@ export default function CaseDetail({ id, onChange }) {
           Requested {when(asked.at)}. {c.control_mode === 'human' ? 'An operator has the case.' : 'No operator has taken it yet. The AI has stopped replying on its own.'}
         </Alert>
       )}
+      {blocked && <Alert color="red" variant="light" title="Opted out (STOP)">No message, reminder or outreach can be sent to this number.</Alert>}
+      {aiOff && !blocked && <Alert color="orange" variant="light" title="AI is off">Customers get rule-based replies. A confirmed request waits here for you; nothing is written to the TMS automatically.</Alert>}
+      {confirmed && (
+        <Alert color="blue" variant="light" title="Customer confirmed, not yet done">
+          {words(confirmed.type)}{confirmed.date ? `: ${confirmed.date}, ${confirmed.slot}` : ''}. Sending it writes to the TMS and reads it back. The customer is not messaged.
+          <Group mt="xs"><Button size="xs" loading={busy === 'book'} onClick={() => act('book')}>Send to TMS</Button></Group>
+        </Alert>
+      )}
       {c.change_requested && (
         <Alert color="grape" variant="light" title="The customer asked for a change">
           Nothing was changed in the booking or the payment. Check the conversation, then mark it as checked.
@@ -89,10 +129,10 @@ export default function CaseDetail({ id, onChange }) {
       {unknown && <Alert color="red" variant="light" title="Unproven TMS write">Nothing is confirmed. Re-check it, and look at the TMS timeline before contacting the customer.</Alert>}
       <Group gap="xs">
         <Action loading={busy === 'link'} onClick={() => act('link')}>Customer chat link</Action>
-        {c.state === 'NEW' && <Action loading={busy === 'outreach'} onClick={() => act('outreach', {}, 'Opening message queued')}>Contact now</Action>}
+        {c.state === 'NEW' && <Action why={blocked ? 'This number opted out (STOP).' : ''} loading={busy === 'outreach'} onClick={() => act('outreach')}>Send opening message</Action>}
         <Action why={!open ? `The case is ${words(c.state)}.` : c.control_mode === 'human' ? 'You already have this case.' : ''} onClick={() => act('takeover', {}, 'You have taken over')}>Take over</Action>
         <Action why={releaseWhy} onClick={() => act('release', {}, 'Returned to the AI')}>Release to AI</Action>
-        <Action why={c.state !== 'NEEDS_OPS' ? 'Only cases that need attention can be resolved.' : ''} onClick={() => { setNote(''); setChecked(false); setResolving(true) }}>Resolve</Action>
+        <Action why={resolveWhy} onClick={() => { setNote(''); setForm(BLANK); setResolving(true) }}>Resolve</Action>
         {c.state === 'RESOLVED' && <Action onClick={() => { setNote(''); setChanging('reopen') }}>Reopen</Action>}
         {c.state === 'RESOLVED' && <Action onClick={() => { setNote(''); setChanging('close') }}>Close</Action>}
         <Action why={!unknown ? 'There is no unknown write.' : ''} loading={busy === 'reconcile'} onClick={() => act('reconcile')}>Re-check unknown write</Action>
@@ -114,7 +154,8 @@ export default function CaseDetail({ id, onChange }) {
         </Tabs.List>
         <Tabs.Panel value="chat" pt="sm">
           <Messages messages={messages} paymentLink={paymentLink} height={340} />
-          <Composer onSend={(text) => act('send', { text })} placeholder="Reply as operator (takes over from the AI)" />
+          {blocked ? <Text size="sm" c="red" mt="xs">This number opted out (STOP). Messages are blocked.</Text>
+            : <Composer onSend={(text) => act('send', { text })} placeholder="Reply as operator (takes over from the AI)" />}
         </Tabs.Panel>
         <Tabs.Panel value="tms" pt="sm">
           <Button size="xs" loading={busy === 'tms'} onClick={checkTms}>Read shipment from TMS</Button>
@@ -136,12 +177,20 @@ export default function CaseDetail({ id, onChange }) {
           )}
         </Tabs.Panel>
         <Tabs.Panel value="writes" pt="sm">
-          {!actions.length && <Empty title="No writes" note="Nothing has been sent to the TMS for this case." />}
+          {!actions.length && !verifications.length && <Empty title="No writes" note="Nothing has been sent to or checked in the TMS for this case." />}
           {actions.map((a) => (
             <Group key={a.id} gap="xs" mb={6}>
               <Text size="sm" fw={600}>{words(a.type)}</Text><State value={a.state} />
-              <Text size="xs" c="dimmed">{when(a.created_at)}{a.result?.reason ? ` · ${words(a.result.reason)}` : ''}</Text>
+              <Badge variant="light" color={a.origin === 'operator' ? 'violet' : 'gray'}>{ORIGIN[a.origin]}</Badge>
+              <Text size="xs" c="dimmed">{when(a.created_at)}{a.actor ? ` · ${a.actor.replace('operator:', '')}` : ''}{a.result?.reason ? ` · ${words(a.result.reason)}` : ''}</Text>
             </Group>
+          ))}
+          {verifications.map((e, i) => (
+            <Alert key={i} variant="light" color="teal" mt="xs" title={`TMS checked, no write · ${OUTCOMES.find((o) => o.value === e.data.outcome)?.label || e.data.outcome}`}>
+              <Text size="sm">Status {e.data.status} · Payment {e.data.payment_mode} · Next attempt {e.data.next_attempt ? `${e.data.next_attempt.date}, ${e.data.next_attempt.slot}` : 'none'}</Text>
+              <Text size="sm">Note: {e.data.note}{e.data.reference ? ` · Ref ${e.data.reference}` : ''}</Text>
+              <Text size="xs" c="dimmed">{e.actor.replace('operator:', '')} · {when(e.at)}</Text>
+            </Alert>
           ))}
         </Tabs.Panel>
         <Tabs.Panel value="history" pt="sm">
@@ -163,9 +212,19 @@ export default function CaseDetail({ id, onChange }) {
       </Modal>
       <Modal opened={resolving} onClose={() => setResolving(false)} title="Resolve case" zIndex={400}>
         <Stack>
-          <Textarea label="What did you check or do?" value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} autosize minRows={2} data-autofocus />
-          {unproven && <Checkbox color="red" checked={checked} onChange={(e) => setChecked(e.target.checked)} label="A TMS write is still unproven. I checked the TMS timeline myself." />}
-          <Button disabled={!note.trim() || (unproven && !checked)} loading={busy === 'resolve'} onClick={resolve}>Resolve</Button>
+          <Select label="Outcome" placeholder="Choose one" data={OUTCOMES} value={form.outcome} onChange={set('outcome')} comboboxProps={{ zIndex: 500 }} withAsterisk />
+          {PROOF[form.outcome] && <Text size="xs" c="dimmed">{PROOF[form.outcome]}</Text>}
+          {form.outcome === 'reattempt_booked' && (
+            <Group grow>
+              <TextInput type="date" label="Delivery date" value={form.date} onChange={(e) => set('date')(e.target.value)} withAsterisk />
+              <Select label="Time slot" data={SLOTS} value={form.slot} onChange={set('slot')} comboboxProps={{ zIndex: 500 }} withAsterisk />
+            </Group>
+          )}
+          {form.outcome === 'customer_contacted' && <Select label="Contacted by" data={CONTACTS} value={form.contact} onChange={set('contact')} comboboxProps={{ zIndex: 500 }} withAsterisk />}
+          <TextInput label="TMS or booking reference (optional)" value={form.reference} onChange={(e) => set('reference')(e.target.value)} maxLength={60} />
+          <Textarea label="What did you check and do?" description="No names, phone numbers or addresses." value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} autosize minRows={2} withAsterisk />
+          <Checkbox checked={form.verified} onChange={(e) => set('verified')(e.target.checked)} label="I checked this shipment in the TMS. The app will read it again before resolving." />
+          <Button disabled={!formReady} loading={busy === 'resolve'} onClick={resolve}>Confirm resolution</Button>
         </Stack>
       </Modal>
     </Stack>

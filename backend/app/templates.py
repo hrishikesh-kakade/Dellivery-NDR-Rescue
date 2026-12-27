@@ -244,6 +244,30 @@ T = {
         "अभी हम बदलाव नहीं कर सकते। आपके आख़िरी संदेश से बुकिंग नहीं बदली है। थोड़ी देर बाद कोशिश करें।",
         "தற்போது மாற்றம் செய்ய முடியாது. உங்கள் கடைசி செய்தியால் முன்பதிவு மாறவில்லை. பிறகு முயற்சிக்கவும்.",
         "Ippo maatram panna mudiyadhu. Unga kadaisi message-aala booking maarala. Konjam neram kazhichu try pannunga."),
+    "held": (
+        "Noted. Our team will check this and book it. Nothing is booked or changed yet.",
+        "Note kar liya. Hamari team check karke book karegi. Abhi kuch book ya change nahi hua hai.",
+        "नोट कर लिया। हमारी टीम जाँच कर बुक करेगी। अभी कुछ बुक या बदला नहीं गया है।",
+        "குறித்துக்கொண்டோம். எங்கள் குழு சரிபார்த்து பதிவு செய்யும். இன்னும் எதுவும் பதிவாகவோ மாறவோ இல்லை.",
+        "Note pannikittom. Enga team check panni book pannum. Innum edhuvum book aagala, maarala."),
+    "status_booked": (
+        "A delivery attempt is booked for {date}, {slot}.",
+        "Delivery attempt {date}, {slot} ke liye book hai.",
+        "डिलीवरी {date}, {slot} के लिए बुक है।",
+        "{date}, {slot} டெலிவரி பதிவாகியுள்ளது.",
+        "{date}, {slot} delivery book aayirukku."),
+    "status_none": (
+        "No new delivery attempt is booked yet. Tell us a day and time, or reply TEAM for support.",
+        "Abhi naya delivery attempt book nahi hai. Din aur time batayein, ya support ke liye TEAM likhein.",
+        "अभी नई डिलीवरी बुक नहीं है। दिन और समय बताइए, या सपोर्ट के लिए TEAM लिखें।",
+        "புதிய டெலிவரி இன்னும் பதிவாகவில்லை. நாளும் நேரமும் சொல்லுங்கள், அல்லது ஆதரவுக்கு TEAM என அனுப்பவும்.",
+        "Pudhu delivery innum book aagala. Naal, neram sollunga, illa support-ku TEAM nu anuppunga."),
+    "status_unknown": (
+        "I could not check the delivery status just now. Nothing has changed. Reply TEAM for support.",
+        "Abhi delivery status check nahi ho paya. Kuch nahi badla. Support ke liye TEAM likhein.",
+        "अभी डिलीवरी की स्थिति जाँच नहीं हो पाई। कुछ नहीं बदला। सपोर्ट के लिए TEAM लिखें।",
+        "டெலிவரி நிலையை இப்போது சரிபார்க்க முடியவில்லை. எதுவும் மாறவில்லை. ஆதரவுக்கு TEAM என அனுப்பவும்.",
+        "Delivery status ippo check panna mudiyala. Edhuvum maarala. Support-ku TEAM nu anuppunga."),
     "already": (
         "(This was already confirmed; nothing new was booked.)",
         "(Yeh pehle hi confirm ho chuka hai; kuch naya book nahi hua.)",

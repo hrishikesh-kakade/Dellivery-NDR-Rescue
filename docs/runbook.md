@@ -13,7 +13,9 @@ reported done. Press the kill switch if errors persist.
 
 **LLM down.** Nothing to do: rules keep working.
 
-**Kill switch.** Stops AI messages and writes; queued work waits. A customer who writes gets one fixed "cannot make changes" notice. STOP is still recorded at once.
+**Kill switch (AI off).** No model calls, automatic openings, reminders or writes; queued work waits. Customers who write get rule-based replies. A confirmed request moves to Needs ops: open the case and press "Send to TMS". Release to AI is refused. STOP is still recorded at once.
+
+**Resolving.** Choose an outcome and confirm the TMS check; the app reads the TMS again. Not possible with a pending or unproven write, or for an opted-out number.
 
 **Many UNKNOWN or "TMS lookup failed" at once.** The TMS allows 30 requests a minute per key;
 bursts right after a restart share it with the full poll. Wait, then re-check.

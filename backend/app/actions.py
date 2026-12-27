@@ -12,7 +12,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from . import cases, jobs
-from .store import add_event, is_opted_out, is_paused
+from .store import add_event, is_opted_out, is_paused, record_opt_out
 from .tms.client import TmsRejected, TmsUnavailable
 from .tms.limiter import CUSTOMER, RECONCILE
 
@@ -89,6 +89,40 @@ def confirm(db, crypto, tenant_id, case_id, proposal_id: str) -> dict:
                 params = json.loads(crypto.decrypt(params["enc"]))
             action = _insert(conn, crypto, case, proposal_id, proposal["type"], params)
             cases.transition(conn, case, "ACTION_PENDING")
+            return action
+    except UniqueViolation:
+        raise ActionConflict("a matching write already exists for this shipment") from None
+
+
+def by_operator(action: dict) -> bool:
+    return str(action["proposal_id"]).startswith("op:")
+
+
+def operator_write(db, crypto, tenant_id, case_id, operator: str, request: dict) -> dict:
+    """Send what the customer already confirmed. Same ledger, stale check and verification."""
+    try:
+        with db.tx() as conn:
+            case = cases.lock_case(conn, tenant_id, case_id)
+            if case["state"] != "NEEDS_OPS":
+                raise ActionConflict("only a case that needs ops can be booked by an operator")
+            if is_opted_out(conn, tenant_id, case["phone_hash"]):
+                raise ActionConflict("customer has opted out")
+            if conn.execute("SELECT 1 FROM actions WHERE case_id=%s AND state = ANY(%s)"
+                            " AND type<>'opt_out'", (case_id, list(UNRESOLVED))).fetchone():
+                raise ActionConflict("a write is already pending or unproven")
+            params = request["params"]
+            if "enc" in params:
+                params = json.loads(crypto.decrypt(params["enc"]))
+            tries = conn.execute("SELECT count(*) AS n FROM actions WHERE case_id=%s AND"
+                                 " starts_with(proposal_id, %s) AND state='FAILED'",
+                                 (case_id, f"op:{request['id']}")).fetchone()["n"]
+            proposal_id = f"op:{request['id']}:{tries}"
+            if found := _existing(conn, case_id, proposal_id):
+                return found
+            action = _insert(conn, crypto, case, proposal_id, request["type"], params)
+            add_event(conn, tenant_id, case_id, "operator_write",
+                      {"action_id": str(action["id"]), "type": request["type"]},
+                      f"operator:{operator}")
             return action
     except UniqueViolation:
         raise ActionConflict("a matching write already exists for this shipment") from None
@@ -228,11 +262,12 @@ class Executor:
 
     def _blocked(self, conn, action, case) -> str | None:
         """Why this write must not go out now (STOP itself is only subject to the pause)."""
-        if is_paused(conn, case["tenant_id"], case["brand"]):
+        operator = by_operator(action)  # the AI switch and takeover stop the AI, not a person
+        if not operator and is_paused(conn, case["tenant_id"], case["brand"]):
             return "paused"
         if action["type"] == "opt_out":
             return None
-        if case["control_mode"] != "ai":
+        if not operator and case["control_mode"] != "ai":
             return "takeover"
         if is_opted_out(conn, case["tenant_id"], case["phone_hash"]):
             return "opted_out"
@@ -258,6 +293,9 @@ class Executor:
                 self._cancel(action, f"stale_check_{exc.code}", needs_ops=True)
                 return False
             if stale := stale_reason(action["type"], shipment):
+                if stale == "opted_out":
+                    with self.db.tx() as conn:
+                        record_opt_out(conn, case["tenant_id"], case["phone_hash"])
                 self._cancel(action, f"stale_{stale}", needs_ops=True)
                 return False
         # Last look, in the same transaction that commits us to sending.

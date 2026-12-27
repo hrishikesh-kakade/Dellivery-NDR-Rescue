@@ -97,6 +97,9 @@ stateDiagram-v2
   ACTION_PENDING --> CLOSED
   NEEDS_OPS --> AWAITING_CUSTOMER: released
   NEEDS_OPS --> RESOLVED
+  NEW --> RESOLVED: operator, TMS re-read
+  AWAITING_CUSTOMER --> RESOLVED: operator, TMS re-read
+  AWAITING_CONFIRMATION --> RESOLVED: operator, TMS re-read
   NEEDS_OPS --> CLOSED
 ```
 The two NEW exits to CLOSED and NEEDS_OPS are additions to CLAUDE.md.

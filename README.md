@@ -35,7 +35,7 @@ This is a web chat, not WhatsApp.
 | Never claim payment | The app only switches the payment mode and shows the link |
 | No automatic reversal | A request to go back to cash is listed under Attention; payment and bookings stay as they are |
 | STOP | Blocks the phone number for every shipment |
-| Human in control | TEAM or a takeover stops the AI; the kill switch stops all AI messages and writes |
+| Human in control | TEAM or a takeover stops the AI; the kill switch stops model calls and automatic messages and writes; rule replies continue and operators can book confirmed requests |
 
 ## Case labels
 
@@ -46,7 +46,7 @@ This is a web chat, not WhatsApp.
 | Action pending | A confirmed change is being written and checked |
 | Needs review | The customer sent `TEAM` |
 | Needs ops | The system handed over, for example an unproven write or a return it may not make |
-| Resolved | A verified outcome, or resolved by an operator. An operator can reopen or close it |
+| Resolved | A verified outcome, or resolved by an operator after the app re-reads the TMS. An operator can reopen or close it |
 | Closed | Opted out, abuse, superseded by a newer attempt, shipment closed, or closed by operations |
 
 ## How it works

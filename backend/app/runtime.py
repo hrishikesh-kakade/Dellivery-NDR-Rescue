@@ -77,6 +77,7 @@ class Services:
     def setup_demo_tenant(self):
         self.demo_tenant = store.ensure_tenant(self.db, self.crypto,
                                                self.settings.demo_tms_api_key)
+        store.backfill_opt_outs(self.db, self.demo_tenant)
         if self.settings.public_base_url.startswith("https://"):
             with self.db.tx() as conn:
                 url_id = self.crypto.hash("url", self.settings.public_base_url)[:12]

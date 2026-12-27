@@ -9,13 +9,15 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from . import actions, cases, jobs, store
+from . import actions, cases, jobs, policy, store
 from .agent import add_note
 from .reviews import NEEDS_REVIEW, OPEN_REVIEW
+from .tms.client import TmsRejected, TmsUnavailable
 
 router = APIRouter(prefix="/api")
 SESSION_SECONDS = 8 * 3600
@@ -315,8 +317,8 @@ def case_detail(case_id: uuid.UUID, shipment: bool = False, user=Depends(operato
     with s.db.tx() as conn:
         events = conn.execute("SELECT type, data, actor, at FROM events WHERE case_id=%s"
                               " ORDER BY at, id", (case_id,)).fetchall()
-        acts = conn.execute("SELECT id, type, state, result, created_at FROM actions WHERE"
-                            " case_id=%s ORDER BY created_at", (case_id,)).fetchall()
+        acts = conn.execute(ACTIONS_SQL, (case_id,)).fetchall()
+        paused = store.is_paused(conn, case["tenant_id"], case["brand"])
         opted_out = store.is_opted_out(conn, case["tenant_id"], case["phone_hash"])
         flags = conn.execute(f"SELECT ({NEEDS_REVIEW}) AS needs_review, ({OPEN_REVIEW}) AS"
                              " change_requested FROM cases c WHERE c.id=%s", (case_id,)).fetchone()
@@ -327,6 +329,10 @@ def case_detail(case_id: uuid.UUID, shipment: bool = False, user=Depends(operato
                 case["awb"], deadline=time.monotonic() + 10)
             tms = {k: data.get(k) for k in ("status", "payment_mode", "next_attempt",
                                             "opted_out")}
+            if tms.get("opted_out"):
+                with s.db.tx() as conn:
+                    store.record_opt_out(conn, case["tenant_id"], case["phone_hash"])
+                opted_out = True
             tms["timeline"] = [{k: e.get(k) for k in ("at", "event", "detail")}
                                for e in data.get("timeline") or []]
         except Exception as exc:
@@ -334,8 +340,7 @@ def case_detail(case_id: uuid.UUID, shipment: bool = False, user=Depends(operato
     link = payment_link_of(s, case, acts, tms)
     if link:
         with s.db.tx() as conn:
-            acts = conn.execute("SELECT id, type, state, result, created_at FROM actions WHERE"
-                                " case_id=%s ORDER BY created_at", (case_id,)).fetchall()
+            acts = conn.execute(ACTIONS_SQL, (case_id,)).fetchall()
     keep = ("id", "awb", "brand", "reason_code", "language", "state", "close_reason",
             "control_mode", "city", "attempt_no", "attempted_at")
     return {"case": {**{k: case[k] for k in keep}, **flags,
@@ -343,7 +348,26 @@ def case_detail(case_id: uuid.UUID, shipment: bool = False, user=Depends(operato
                      "phone": s.crypto.decrypt(case["phone"]),
                      "address": json.loads(s.crypto.decrypt(case["address"]))},
             "messages": transcript(s, case_id), "events": events, "actions": acts,
-            "shipment": tms, "phone_opted_out": opted_out, "payment_link": link}
+            "shipment": tms, "phone_opted_out": opted_out, "payment_link": link,
+            "ai_off": paused, "confirmed_request": confirmed_request(s, case),
+            "valid_days": [d.isoformat() for d in policy.valid_days()]}
+
+
+ACTIONS_SQL = (
+    "SELECT a.id, a.type, a.state, a.result, a.created_at, CASE WHEN a.proposal_id='stop' THEN"
+    " 'customer_stop' WHEN a.proposal_id LIKE 'op:%%' THEN 'operator' ELSE 'agent' END AS origin,"
+    " (SELECT e.actor FROM events e WHERE e.case_id=a.case_id AND e.type='operator_write' AND"
+    " e.data->>'action_id'=a.id::text LIMIT 1) AS actor FROM actions a WHERE a.case_id=%s"
+    " ORDER BY a.created_at")
+
+
+def confirmed_request(s, case) -> dict | None:
+    """What the customer said yes to while AI was off. Address text stays sealed."""
+    request = s.agent.draft(s.agent.case(case["id"])).get("confirmed")
+    if not request or case["state"] != "NEEDS_OPS":
+        return None
+    params = request["params"]
+    return {"type": request["type"], "date": params.get("date"), "slot": params.get("slot")}
 
 
 def payment_link_of(s, case, acts, tms) -> str | None:
@@ -372,10 +396,13 @@ def opt_outs(user=Depends(operator), s=Depends(services)):
         phones = conn.execute("SELECT count(*) AS n FROM opt_outs WHERE tenant_id=%s",
                               (s.demo_tenant,)).fetchone()["n"]
         rows = conn.execute(
-            "SELECT c.id, c.awb, c.brand, c.state, o.created_at AS opted_out_at FROM opt_outs o"
+            "SELECT c.id, c.awb, c.brand, c.state, c.phone, o.created_at AS opted_out_at"
+            " FROM opt_outs o"
             " JOIN cases c ON c.tenant_id=o.tenant_id AND c.phone_hash=o.phone_hash WHERE"
             " o.tenant_id=%s ORDER BY o.created_at DESC, c.awb LIMIT 100",
             (s.demo_tenant,)).fetchall()
+    for row in rows:
+        row["phone"] = "******" + s.crypto.decrypt(row["phone"])[-4:]
     return {"phones": phones, "cases": rows}
 
 
@@ -453,7 +480,57 @@ def ai_status(s, kill: bool, paused: list) -> dict:
 
 class ConsoleAction(BaseModel):
     text: str = Field(default="", max_length=1000)
-    confirm_unproven: bool = False
+    outcome: str = Field(default="", max_length=40)
+    verified_in_tms: bool = False
+    date: str = Field(default="", max_length=10)
+    slot: str = Field(default="", max_length=20)
+    reference: str = Field(default="", max_length=60)
+    contact: str = Field(default="", max_length=20)
+
+
+OPTED_OUT = "this phone number opted out (STOP): nothing can be sent"
+OUTCOMES = ("reattempt_booked", "address_corrected", "prepaid_switched", "return_confirmed",
+            "customer_contacted", "issue_resolved", "other")
+CONTACTS = ("phone", "chat", "email", "in_person")
+
+
+def read_shipment(s, case) -> dict:
+    """A live TMS read. A TMS-side opt-out is recorded here as a local block too."""
+    try:
+        shipment = s.client_for(case["tenant_id"]).get_shipment(
+            case["awb"], deadline=time.monotonic() + 15)
+    except (TmsUnavailable, TmsRejected):
+        raise cases.NotAllowed("the TMS could not be read; nothing changed, try again") from None
+    if shipment.get("opted_out"):
+        with s.db.tx() as conn:
+            store.record_opt_out(conn, case["tenant_id"], case["phone_hash"])
+    return shipment
+
+
+def verification_for(s, case, shipment: dict, body: ConsoleAction) -> dict:
+    """Does the TMS show what the operator says? Returns the record to keep, or refuses."""
+    booked = shipment.get("next_attempt") or {}
+    if body.outcome == "reattempt_booked" and (
+            not body.date or (booked.get("date"), booked.get("slot")) != (body.date, body.slot)):
+        shown = f"{booked.get('date')}, {booked.get('slot')}" if booked else "no booking"
+        raise cases.NotAllowed(f"the TMS shows {shown}, not the date and slot entered")
+    if body.outcome == "address_corrected":
+        now, before = shipment.get("address") or {}, json.loads(s.crypto.decrypt(case["address"]))
+        if not now or all(now.get(k) == before.get(k) for k in ("line1", "landmark", "pincode")):
+            raise cases.NotAllowed("the TMS still shows the address from the failed attempt")
+    if body.outcome == "prepaid_switched" and shipment.get("payment_mode") != "PREPAID_PENDING":
+        raise cases.NotAllowed(f"the TMS shows payment mode {shipment.get('payment_mode')}")
+    if body.outcome == "return_confirmed" and shipment.get("status") != "RTO_CONFIRMED":
+        raise cases.NotAllowed(f"the TMS shows {shipment.get('status')}, not a confirmed return")
+    if body.outcome == "customer_contacted" and body.contact not in CONTACTS:
+        raise cases.NotAllowed("choose how the customer was contacted")
+    record = {"outcome": body.outcome, "status": shipment.get("status"),
+              "payment_mode": shipment.get("payment_mode"),
+              "next_attempt": {k: booked.get(k) for k in ("date", "slot")} if booked else None,
+              "note": body.text.strip(), "reference": body.reference.strip(), "write": False}
+    if body.outcome == "customer_contacted":
+        record["contact"] = body.contact
+    return record
 
 
 def unresolved(conn, case_id, states=("PENDING", "IN_FLIGHT", "ACKNOWLEDGED", "UNKNOWN")):
@@ -471,12 +548,12 @@ def case_action(case_id: uuid.UUID, what: str, body: ConsoleAction, user=Depends
             with s.db.tx() as conn:  # same row lock the AI takes before it speaks
                 cases.lock_case(conn, case["tenant_id"], case_id)
                 conn.execute("UPDATE cases SET control_mode='human' WHERE id=%s", (case_id,))
+                if what == "send" and store.is_opted_out(conn, case["tenant_id"],
+                                                         case["phone_hash"]):
+                    raise cases.NotAllowed(OPTED_OUT)
                 add_note(conn, case, "takeover", actor)
-            if what == "send":
-                with s.db.tx() as conn:
-                    if store.is_opted_out(conn, case["tenant_id"], case["phone_hash"]):
-                        raise cases.NotAllowed("customer has opted out")
-                s.agent.post(case, body.text, author="human")
+            if what == "send" and not s.agent.post(case, body.text, author="human"):
+                raise cases.NotAllowed(OPTED_OUT)
         elif what == "release":
             if case["state"] == "NEEDS_OPS":
                 cases.release_to_ai(s.db, case["tenant_id"], case_id, user)
@@ -486,22 +563,49 @@ def case_action(case_id: uuid.UUID, what: str, body: ConsoleAction, user=Depends
                     if locked["state"] not in cases.OPEN_STATES:
                         raise cases.NotAllowed(
                             f"the case is {locked['state']}; it cannot go back to the AI")
+                    if store.is_paused(conn, case["tenant_id"], case["brand"]):
+                        raise cases.NotAllowed(cases.AI_OFF)
+                    if store.is_opted_out(conn, case["tenant_id"], case["phone_hash"]):
+                        raise cases.NotAllowed("customer has opted out")
                     if locked["control_mode"] == "ai":
                         raise cases.NotAllowed("the AI already has this case")
                     if unresolved(conn, case_id):
                         raise cases.NotAllowed("an action is still unresolved")
                     conn.execute("UPDATE cases SET control_mode='ai' WHERE id=%s", (case_id,))
                     add_note(conn, case, "released", actor)
+            s.agent.forget_confirmed(s.agent.case(case_id))
         elif what == "resolve":
+            if body.outcome not in OUTCOMES or not body.text.strip() or not body.verified_in_tms:
+                raise cases.NotAllowed("choose an outcome, write a note and confirm the TMS check")
+            with s.db.tx() as conn:  # refuse early, before spending a TMS call
+                cases.check_resolvable(conn, cases.lock_case(conn, case["tenant_id"], case_id))
+            record = verification_for(s, case, read_shipment(s, case), body)
+            cases.resolve_by_operator(s.db, case["tenant_id"], case_id, user, body.text.strip(),
+                                      record)
+        elif what == "book":
+            row = s.agent.case(case_id)
+            request = s.agent.draft(row).get("confirmed")
+            if not request:
+                raise cases.NotAllowed("there is no customer-confirmed request to send")
+            params = request["params"]
+            if request["type"] == "reattempt" and not policy.slot_ok(
+                    date.fromisoformat(params["date"]), params["slot"]):
+                raise cases.NotAllowed("that date or slot has passed: ask the customer again")
             with s.db.tx() as conn:
-                unproven = unresolved(conn, case_id)
-            if unproven and not body.confirm_unproven:
-                raise cases.NotAllowed("a TMS write is still unproven: check the TMS timeline,"
-                                       " then tick the confirmation")
-            cases.resolve_by_operator(s.db, case["tenant_id"], case_id, user, body.text.strip())
-            if unproven:
-                with s.db.tx() as conn:
-                    add_note(conn, case, "resolved_with_unproven_write", actor)
+                if request["type"] not in policy.allowed(conn, row):
+                    raise cases.NotAllowed("the brand policy does not allow this action")
+            try:
+                action = actions.operator_write(s.db, s.crypto, case["tenant_id"], case_id, user,
+                                                request)
+            except actions.ActionConflict as exc:
+                raise cases.NotAllowed(str(exc)) from None
+            state = s.worker.settle(action["id"], 30)
+            if state == "VERIFIED":
+                s.agent.forget_confirmed(s.agent.case(case_id))
+            return {"ok": True, "verified": state == "VERIFIED", "message":
+                    {"VERIFIED": "Booked and verified in the TMS. The customer was not messaged.",
+                     "FAILED": "The write failed. See the Writes tab."}.get(
+                         state, "Sent, not yet proven. See the Writes tab.")}
         elif what in ("reopen", "close"):
             cases.change_resolved(s.db, case["tenant_id"], case_id, user,
                                   "NEEDS_OPS" if what == "reopen" else "CLOSED",
@@ -526,14 +630,26 @@ def case_action(case_id: uuid.UUID, what: str, body: ConsoleAction, user=Depends
                                     (case_id,)).fetchone():
                     raise cases.NotAllowed("there is no open change request")
                 add_note(conn, case, "change_reviewed", actor)
-        elif what == "outreach":
-            if case["state"] != "NEW":
-                raise cases.NotAllowed("already contacted")
+        elif what == "outreach":  # the fixed opening template: no AI involved
             with s.db.tx() as conn:
-                jobs.enqueue(conn, "outreach", f"outreach:{case_id}",
-                             tenant_id=case["tenant_id"], case_id=case_id)
-                add_note(conn, case, "outreach_requested", actor)
-            s.worker.wake.set()
+                locked = cases.lock_case(conn, case["tenant_id"], case_id)
+                if locked["state"] != "NEW":
+                    raise cases.NotAllowed("already contacted")
+                if store.is_opted_out(conn, case["tenant_id"], case["phone_hash"]):
+                    raise cases.NotAllowed(OPTED_OUT)
+            shipment = read_shipment(s, case)
+            if shipment.get("opted_out"):
+                s.agent._move(locked, "CLOSED", close_reason="opted_out")
+                raise cases.NotAllowed("the TMS shows this customer opted out; nothing was sent")
+            if shipment.get("status") != "NDR" or shipment.get("next_attempt"):
+                s.agent._move(locked, "CLOSED", close_reason="shipment_closed")
+                raise cases.NotAllowed("the shipment no longer needs contact; nothing was sent")
+            if not s.agent.open(locked, manual=True):
+                raise cases.NotAllowed("the message was not sent")
+            with s.db.tx() as conn:
+                add_note(conn, case, "outreach_sent", actor)
+            return {"ok": True, "verified": True,
+                    "message": "Opening message sent to the customer chat"}
         elif what == "link":
             if case["state"] == "NEW":
                 s.agent.open(case)
