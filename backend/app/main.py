@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import store
+from . import api, console, store
 from .config import Settings
 from .db import ping
 from .runtime import Services
@@ -52,6 +52,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         _configure_logging()
         app.state.services = services = _build(settings)
+        if services:
+            try:
+                services.load_model()
+            except Exception as exc:  # database still waking up; retried by the poller thread
+                log.warning("saved model not loaded: %s", type(exc).__name__)
         if services and settings.worker_enabled:
             services.start()
         yield
@@ -60,6 +65,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Dellivery NDR agent", lifespan=lifespan)
     app.state.services = None
+    app.include_router(api.router)
+    app.include_router(console.router)
 
     @app.get("/health")
     def health():

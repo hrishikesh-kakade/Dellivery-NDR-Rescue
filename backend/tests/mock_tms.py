@@ -3,6 +3,7 @@
 See docs/sandbox-findings.md. ASSUMPTION (not observed): 4xx/5xx answers are not cached
 under the idempotency key.
 """
+
 import json
 import re
 from datetime import date, timedelta
@@ -20,25 +21,53 @@ class MockTms:
         self.calls = []  # (method, path)
         self.writes = []  # (awb, action, key) that changed something
         self.webhooks = []
+        self.bodies = []  # (awb, action, body) for each write that changed something
 
-    def add(self, awb="AWB1", ndr_id=None, attempted_at="2026-12-22T10:00:00+05:30",
-            attempt_no=1, phone="9876500001", payment_mode="COD", status="NDR"):
+    def add(
+        self,
+        awb="AWB1",
+        ndr_id=None,
+        attempted_at="2026-12-22T10:00:00+05:30",
+        attempt_no=1,
+        phone="9876500001",
+        payment_mode="COD",
+        status="NDR",
+    ):
         item = {
-            "ndr_id": ndr_id or f"NDR-{awb}", "awb": awb, "brand": "Wakefit",
-            "reason_code": "CUSTOMER_UNAVAILABLE", "courier_remark": "not reachable",
-            "attempt_no": attempt_no, "attempted_at": attempted_at,
-            "payment_mode": payment_mode, "cod_amount": 399,
+            "ndr_id": ndr_id or f"NDR-{awb}",
+            "awb": awb,
+            "brand": "Wakefit",
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "courier_remark": "not reachable",
+            "attempt_no": attempt_no,
+            "attempted_at": attempted_at,
+            "payment_mode": payment_mode,
+            "cod_amount": 399,
             "customer": {"name": "Test Person", "phone": phone, "preferred_language": None},
             "address": {"line1": "1 Test Street", "city": "Bengaluru", "pincode": "560038"},
             "items": [],
         }
         self.ndrs.append(item)
-        self.shipments.setdefault(awb, {
-            "awb": awb, "brand": "Wakefit", "status": status, "payment_mode": payment_mode,
-            "cod_amount": 399, "address": dict(item["address"]), "next_attempt": None,
-            "opted_out": False,
-            "timeline": [{"at": attempted_at, "event": "DELIVERY_FAILED",
-                          "detail": "CUSTOMER_UNAVAILABLE"}]})
+        self.shipments.setdefault(
+            awb,
+            {
+                "awb": awb,
+                "brand": "Wakefit",
+                "status": status,
+                "payment_mode": payment_mode,
+                "cod_amount": 399,
+                "address": dict(item["address"]),
+                "next_attempt": None,
+                "opted_out": False,
+                "timeline": [
+                    {
+                        "at": attempted_at,
+                        "event": "DELIVERY_FAILED",
+                        "detail": "CUSTOMER_NOT_REACHABLE",
+                    }
+                ],
+            },
+        )
         return item
 
     def fail(self, method: str, path: str, *kinds: str):
@@ -83,8 +112,9 @@ class MockTms:
         if method == "GET" and path.startswith("/v1/pincodes/"):
             pin = path.rsplit("/", 1)[1]
             valid, serviceable = SERVICEABLE.get(pin, (True, True))
-            return httpx.Response(200, json={"pincode": pin, "valid": valid,
-                                             "serviceable": serviceable})
+            return httpx.Response(
+                200, json={"pincode": pin, "valid": valid, "serviceable": serviceable}
+            )
         if method == "POST" and path == "/v1/sandbox/ndr":
             n = len(self.ndrs) + 1
             return httpx.Response(201, json=self.add(f"NEW{n}", phone=f"90000{n:05d}"))
@@ -104,16 +134,29 @@ class MockTms:
         if error := self._apply(shipment, action, body):
             return error
         self.writes.append((awb, action, key))
-        answer = {k: shipment.get(k) for k in ("awb", "status", "next_attempt", "address",
-                                               "payment_mode", "payment_link", "opted_out")}
+        self.bodies.append((awb, action, body))
+        answer = {
+            k: shipment.get(k)
+            for k in (
+                "awb",
+                "status",
+                "next_attempt",
+                "address",
+                "payment_mode",
+                "payment_link",
+                "opted_out",
+            )
+        }
         answer = json.loads(json.dumps(answer))
         self.keys[(awb, action, key)] = answer
         return httpx.Response(200, json=answer)
 
     def _apply(self, shipment, action, body):
         def note(event, detail):
-            shipment["timeline"].append({"at": "2026-12-23T10:00:00+05:30", "event": event,
-                                         "detail": detail})
+            shipment["timeline"].append(
+                {"at": "2026-12-23T10:00:00+05:30", "event": event, "detail": detail}
+            )
+
         if action == "reattempt":
             last = self.today + timedelta(days=3)
             if not self.today.isoformat() <= body.get("date", "") <= last.isoformat():
@@ -148,14 +191,29 @@ class MockTms:
     def _list(self, params):
         if awb := params.get("awb"):
             data = [{**i, "status": "open"} for i in self.ndrs if i["awb"] == awb]
-            return httpx.Response(200, json={"data": data, "page": 1, "per_page": 50,
-                                             "total": len(data), "next_page": None})
+            return httpx.Response(
+                200,
+                json={
+                    "data": data,
+                    "page": 1,
+                    "per_page": 50,
+                    "total": len(data),
+                    "next_page": None,
+                },
+            )
         page, per_page = int(params.get("page", 1)), int(params.get("per_page", 50))
-        chunk = self.ndrs[(page - 1) * per_page: page * per_page]
+        chunk = self.ndrs[(page - 1) * per_page : page * per_page]
         more = page * per_page < len(self.ndrs)
-        return httpx.Response(200, json={"data": chunk, "page": page, "per_page": per_page,
-                                         "total": len(self.ndrs),
-                                         "next_page": page + 1 if more else None})
+        return httpx.Response(
+            200,
+            json={
+                "data": chunk,
+                "page": page,
+                "per_page": per_page,
+                "total": len(self.ndrs),
+                "next_page": page + 1 if more else None,
+            },
+        )
 
 
 def _error(status, code):

@@ -1,4 +1,5 @@
 """Database tests need TEST_DATABASE_URL: an EMPTY database that may be wiped."""
+
 import base64
 import os
 import subprocess
@@ -20,23 +21,35 @@ from .mock_tms import MockTms
 
 BACKEND = Path(__file__).resolve().parents[1]
 URL = os.environ.get("TEST_DATABASE_URL", "")
-TABLES = ("tenants, cases, messages, actions, jobs, events, opt_outs, brand_config,"
-          " chat_links, operators, settings")
+TABLES = (
+    "tenants, cases, messages, actions, jobs, events, opt_outs, brand_config,"
+    " chat_links, operators, settings"
+)
 
 
 @pytest.fixture(scope="session")
 def migrated():
     if not URL:
         pytest.skip("TEST_DATABASE_URL not set")
-    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=BACKEND, check=True,
-                   env={**os.environ, "DATABASE_URL": URL}, capture_output=True)
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=BACKEND,
+        check=True,
+        env={**os.environ, "DATABASE_URL": URL},
+        capture_output=True,
+    )
 
 
 def make_settings(**extra):
-    values = {"database_url": URL, "app_secret": "test-secret-0123456789",
-              "encryption_key": base64.urlsafe_b64encode(b"k" * 32).decode(),
-              "tms_base_url": "http://tms.test", "demo_tms_api_key": "test-tms-key",
-              "public_base_url": "https://app.test", "worker_enabled": False}
+    values = {
+        "database_url": URL,
+        "app_secret": "test-secret-0123456789",
+        "encryption_key": base64.urlsafe_b64encode(b"k" * 32).decode(),
+        "tms_base_url": "http://tms.test",
+        "demo_tms_api_key": "test-tms-key",
+        "public_base_url": "https://app.test",
+        "worker_enabled": False,
+    }
     return Settings(**{**values, **extra})
 
 
@@ -49,8 +62,9 @@ class World:
         limiter = RateLimiter()
         limiter.acquire = lambda *a, **k: True
         limiter.penalize = lambda *a, **k: None
-        self.s = Services(make_settings(), http=self.tms.client(), limiter=limiter,
-                          sleep=lambda _: None)
+        self.s = Services(
+            make_settings(), http=self.tms.client(), limiter=limiter, sleep=lambda _: None
+        )
         self.db = self.s.db
         self.tenant = store.ensure_tenant(self.db, self.s.crypto, "test-tms-key")
 
@@ -69,8 +83,7 @@ class World:
 
     def propose(self, case, action_type="reattempt", params=None):
         if params is None:
-            params = {"date": (self.tms.today + timedelta(days=1)).isoformat(),
-                      "slot": "evening"}
+            params = {"date": (self.tms.today + timedelta(days=1)).isoformat(), "slot": "evening"}
         proposal_id = str(uuid.uuid4())
         with self.db.tx() as conn:
             locked = cases.lock_case(conn, self.tenant, case["id"])

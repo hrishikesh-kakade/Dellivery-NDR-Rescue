@@ -20,11 +20,20 @@ class Db:
 
     def __init__(self, database_url: str):
         self.pool = ConnectionPool(
-            database_url, min_size=0, max_size=8, max_idle=60, open=True,
+            database_url,
+            min_size=0,
+            max_size=8,
+            max_idle=60,
+            open=True,
             check=ConnectionPool.check_connection,
             # prepare_threshold=None: connection poolers (Neon) reject prepared statements.
-            kwargs={"row_factory": dict_row, "autocommit": True, "prepare_threshold": None,
-                    "connect_timeout": 10})
+            kwargs={
+                "row_factory": dict_row,
+                "autocommit": True,
+                "prepare_threshold": None,
+                "connect_timeout": 10,
+            },
+        )
 
     def tx(self):
         """One transaction. Never call the TMS or an LLM inside it."""

@@ -4,12 +4,14 @@ import threading
 
 import httpx
 
-from . import jobs, store
+from . import jobs, models, store
 from .actions import Executor
+from .agent import Agent
 from .config import Settings
 from .crypto import Crypto
 from .db import Db
 from .ingestion import Ingestor
+from .llm import Interpreter
 from .tms.client import TIMEOUT, TmsClient
 from .tms.limiter import RateLimiter
 from .worker import Poller, Worker
@@ -30,10 +32,30 @@ class Services:
         self.ingestor = Ingestor(self.db, self.crypto, self.client_for)
         self.worker = Worker(self.db, self.executor,
                              {"register_webhook": self._register_webhook})
+        interpreter = Interpreter(settings.llm_base_url, settings.llm_api_key, settings.llm_model,
+                                  on_usage=self.record_usage)
+        self.agent = Agent(self.db, self.crypto, self.client_for, self.worker, interpreter,
+                           settings.reminder_minutes)
+        model = self.agent.llm
+        logging.getLogger("llm").info(
+            "interpreter %s", f"{model.model} at {httpx.URL(model.base_url).host}"
+            if model.enabled else "off (rules only)")
+        self.worker.handlers.update(outreach=self.agent.outreach_job,
+                                    reminder=self.agent.reminder_job)
         self.poller: Poller | None = None
         self.demo_tenant = None
         self._threads: list[threading.Thread] = []
         self._stopping = threading.Event()
+
+    def record_usage(self, data: dict):
+        with self.db.tx() as conn:
+            store.add_event(conn, self.demo_tenant, None, "llm_usage", data)
+
+    def load_model(self):
+        """Use the model the operator last selected. The environment model is the default."""
+        chosen = models.active_interpreter(self)
+        if chosen:
+            self.agent.llm = chosen
 
     def client_for(self, tenant_id) -> TmsClient:
         with self.db.tx() as conn:
@@ -70,6 +92,7 @@ class Services:
         while not self._stopping.is_set():
             try:
                 self.setup_demo_tenant()
+                self.load_model()
                 break
             except Exception as exc:  # database still waking up
                 log.error("demo tenant setup: %s", type(exc).__name__)
@@ -77,8 +100,9 @@ class Services:
         else:
             return
         self.worker.wake.set()
-        self.poller = Poller(self.ingestor, self.demo_tenant,
-                             self.settings.poll_interval_seconds)
+        self.poller = Poller(
+            self.ingestor, self.demo_tenant, self.settings.poll_interval_seconds,
+            lambda tenant: self.agent.queue_outreach(tenant, self.settings.outreach_limit))
         self.poller.run_forever()
 
     def _spawn(self, target):

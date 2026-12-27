@@ -7,6 +7,7 @@ import threading
 import time
 
 from . import jobs
+from .store import is_paused
 
 log = logging.getLogger("worker")
 HINT_MIN_GAP = 20
@@ -25,6 +26,42 @@ class Worker:
         job = jobs.claim(self.db)
         if job is None:
             return False
+        self._run(job)
+        return True
+
+    def settle(self, action_id, budget: float) -> str:
+        """Drive one action while a customer waits, respecting retry delays.
+
+        Ends VERIFIED, FAILED or UNKNOWN. While paused it returns the unfinished state and
+        leaves the job queued, so nothing is sent and nothing is thrown away.
+        """
+        end = time.monotonic() + budget
+        while True:
+            with self.db.tx() as conn:
+                row = conn.execute(
+                    "SELECT a.state, a.tenant_id, c.brand FROM actions a JOIN cases c"
+                    " ON c.id=a.case_id WHERE a.id=%s", (action_id,)).fetchone()
+                paused = is_paused(conn, row["tenant_id"], row["brand"])
+            state = row["state"]
+            if state in ("VERIFIED", "FAILED", "UNKNOWN") or paused:
+                return state
+            left = end - time.monotonic()
+            due = jobs.action_due(self.db, action_id)
+            if due is None:
+                if left <= 1:
+                    return state  # another worker holds it
+            elif due >= left - 1:  # the next retry would not fit in this turn
+                if job := jobs.claim_action(self.db, action_id):
+                    self._give_up(job)
+                    continue
+            elif due == 0:
+                if job := jobs.claim_action(self.db, action_id):
+                    job["budget"] = left
+                    self._run(job)
+                    continue
+            time.sleep(0.2)
+
+    def _run(self, job):
         try:
             if job["attempts"] > jobs.MAX_ATTEMPTS:  # kept crashing mid-job
                 self._give_up(job)
@@ -38,7 +75,6 @@ class Worker:
             log.error("job %s (%s) case %s failed: %s", job["id"], job["type"], job["case_id"],
                       type(exc).__name__)
             self._later(job, jobs.Requeue(why=type(exc).__name__))
-        return True
 
     def _later(self, job, again: jobs.Requeue):
         if not again.free and job["attempts"] >= jobs.MAX_ATTEMPTS:
@@ -67,8 +103,9 @@ class Worker:
 
 
 class Poller:
-    def __init__(self, ingestor, tenant_id, interval: int):
+    def __init__(self, ingestor, tenant_id, interval: int, after=lambda tenant_id: None):
         self.ingestor, self.tenant_id, self.interval = ingestor, tenant_id, interval
+        self.after = after
         self.hint = threading.Event()
         self.stopping = threading.Event()
 
@@ -79,10 +116,12 @@ class Poller:
                 if time.monotonic() >= next_full:
                     next_full = time.monotonic() + self.interval
                     log.info("full poll: %d new cases", self.ingestor.poll_all(self.tenant_id))
+                    self.after(self.tenant_id)
                 elif self.hint.is_set():
                     self.hint.clear()
                     log.info("hint poll: %d new cases",
                              self.ingestor.poll_recent(self.tenant_id))
+                    self.after(self.tenant_id)
                     self.stopping.wait(HINT_MIN_GAP)  # many webhooks, one poll
             except Exception as exc:
                 log.error("poll failed: %s", type(exc).__name__)

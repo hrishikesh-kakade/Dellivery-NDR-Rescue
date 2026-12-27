@@ -1,4 +1,5 @@
 """The Phase 2 gate: one write, lost response, duplicate event, crash recovery."""
+
 import threading
 
 import pytest
@@ -23,6 +24,7 @@ def confirmed(world, **ndr):
 
 
 # ---- exactly one write ----
+
 
 def test_yes_writes_once_and_verifies_by_get(world):
     case, proposal = confirmed(world)
@@ -69,8 +71,19 @@ def test_yes_to_a_replaced_proposal_is_refused(world):
 
 # ---- lost responses and TMS errors ----
 
-@pytest.mark.parametrize("kinds", [("lost",), ("lost500",), ("lost", "lost", "lost"), ("500",),
-                                   ("429",), ("timeout",), ("500", "lost")])
+
+@pytest.mark.parametrize(
+    "kinds",
+    [
+        ("lost",),
+        ("lost500",),
+        ("lost", "lost", "lost"),
+        ("500",),
+        ("429",),
+        ("timeout",),
+        ("500", "lost"),
+    ],
+)
 def test_bad_responses_still_book_exactly_once(world, kinds):
     case, _ = confirmed(world)
     world.tms.fail("POST", "reattempt$", *kinds)
@@ -94,8 +107,11 @@ def test_unprovable_write_ends_unknown_then_needs_ops_then_reconciles(world):
     action = world.action()
     body = world.s.crypto.decrypt(action["body"])
     world.tms.faults.clear()
-    world.tms.client().post("http://tms.test/v1/shipments/AWB1/reattempt", content=body,
-                            headers={"Authorization": "Bearer x", "Idempotency-Key": "late"})
+    world.tms.client().post(
+        "http://tms.test/v1/shipments/AWB1/reattempt",
+        content=body,
+        headers={"Authorization": "Bearer x", "Idempotency-Key": "late"},
+    )
     world.sql("UPDATE jobs SET run_at=now() WHERE type='reconcile_action'")
     world.s.worker.run_once()
     assert world.action()["state"] == "VERIFIED"
@@ -156,6 +172,7 @@ def test_tms_down_before_first_send_fails_as_not_sent(world):
 
 
 # ---- crash recovery and fencing ----
+
 
 class Crash(BaseException):
     """Stands for the process dying: nothing gets to clean up."""
@@ -243,11 +260,18 @@ def test_job_that_keeps_crashing_settles_the_action_before_dying(world):
 
 # ---- reasons not to write ----
 
-@pytest.mark.parametrize("change,reason", [
-    ({"status": "RTO_CONFIRMED"}, "stale_status_not_ndr"),
-    ({"next_attempt": {"date": "2026-12-25", "slot": "morning"}}, "stale_attempt_already_booked"),
-    ({"opted_out": True}, "stale_opted_out"),
-])
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"status": "RTO_CONFIRMED"}, "stale_status_not_ndr"),
+        (
+            {"next_attempt": {"date": "2026-12-25", "slot": "morning"}},
+            "stale_attempt_already_booked",
+        ),
+        ({"opted_out": True}, "stale_opted_out"),
+    ],
+)
 def test_stale_shipment_blocks_the_write(world, change, reason):
     case, _ = confirmed(world)
     world.tms.shipments["AWB1"].update(change)
@@ -264,10 +288,14 @@ def test_takeover_cancels_a_pending_write(world):
     assert world.reload(case)["state"] == "NEEDS_OPS"
 
 
-@pytest.mark.parametrize("switch", [
-    "INSERT INTO settings VALUES ('kill_switch','on')",
-    "INSERT INTO brand_config (tenant_id, brand, paused) SELECT id, 'Wakefit', true FROM tenants",
-])
+@pytest.mark.parametrize(
+    "switch",
+    [
+        "INSERT INTO settings VALUES ('kill_switch','on')",
+        "INSERT INTO brand_config (tenant_id, brand, paused) "
+        "SELECT id, 'Wakefit', true FROM tenants",
+    ],
+)
 def test_pause_keeps_the_write_queued_without_using_attempts(world, switch):
     confirmed(world)
     world.sql(switch)
@@ -286,8 +314,9 @@ def test_booking_replaced_by_someone_else_goes_to_ops(world):
     body = world.s.crypto.decrypt(world.action()["body"])
     headers = {"Authorization": "Bearer x"}
     url = "http://tms.test/v1/shipments/AWB1/reattempt"
-    world.tms.client().post(url, content=body,
-                            headers={**headers, "Idempotency-Key": str(world.action()["id"])})
+    world.tms.client().post(
+        url, content=body, headers={**headers, "Idempotency-Key": str(world.action()["id"])}
+    )
     world.tms.shipments["AWB1"]["next_attempt"] = {"date": "2030-01-01", "slot": "morning"}
     world.drain()
     assert world.action()["result"] == {"overwritten": True}
@@ -296,12 +325,24 @@ def test_booking_replaced_by_someone_else_goes_to_ops(world):
 
 # ---- the other write types ----
 
-@pytest.mark.parametrize("action_type,params,path", [
-    ("address", {"line1": "2 New Road", "landmark": "Near park", "city": "Bengaluru",
-                 "pincode": "560038"}, "address"),
-    ("prepaid", {}, "payment-mode"),
-    ("rto", {}, "rto"),
-])
+
+@pytest.mark.parametrize(
+    "action_type,params,path",
+    [
+        (
+            "address",
+            {
+                "line1": "2 New Road",
+                "landmark": "Near park",
+                "city": "Bengaluru",
+                "pincode": "560038",
+            },
+            "address",
+        ),
+        ("prepaid", {}, "payment-mode"),
+        ("rto", {}, "rto"),
+    ],
+)
 def test_other_writes_verify(world, action_type, params, path):
     case = world.case()
     world.yes(case, world.propose(case, action_type, params))
@@ -318,8 +359,10 @@ def test_stop_cancels_pending_write_opts_out_and_closes(world):
     assert request_opt_out(world.db, world.s.crypto, world.tenant, case["id"])["id"] == first["id"]
     world.drain()
     assert world.tms.posts("reattempt") == [] and len(world.tms.posts("opt-out")) == 1
-    assert (world.reload(case)["state"], world.reload(case)["close_reason"]) == ("CLOSED",
-                                                                                "opted_out")
+    assert (world.reload(case)["state"], world.reload(case)["close_reason"]) == (
+        "CLOSED",
+        "opted_out",
+    )
     # A later NDR for the same phone opens no outreach.
     later = world.case("AWB2")
     assert (later["state"], later["close_reason"]) == ("CLOSED", "opted_out")

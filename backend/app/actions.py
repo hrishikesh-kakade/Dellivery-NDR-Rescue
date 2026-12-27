@@ -3,6 +3,7 @@
 The action state says what happened to the write; only a GET makes it VERIFIED.
 """
 import json
+import re
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -83,8 +84,10 @@ def confirm(db, crypto, tenant_id, case_id, proposal_id: str) -> dict:
                 raise ActionConflict("a person has taken over this case")
             if is_opted_out(conn, tenant_id, case["phone_hash"]):
                 raise ActionConflict("customer has opted out")
-            action = _insert(conn, crypto, case, proposal_id, proposal["type"],
-                             proposal["params"])
+            params = proposal["params"]
+            if "enc" in params:  # personal data is sealed while it waits for the yes
+                params = json.loads(crypto.decrypt(params["enc"]))
+            action = _insert(conn, crypto, case, proposal_id, proposal["type"], params)
             cases.transition(conn, case, "ACTION_PENDING")
             return action
     except UniqueViolation:
@@ -122,8 +125,24 @@ def verify(action_type: str, body: dict, shipment: dict) -> tuple[bool, dict]:
         address = shipment.get("address") or {}
         return all(address.get(k) == body.get(k) for k in ("line1", "landmark", "pincode")), {}
     if action_type == "prepaid":
-        return shipment.get("payment_mode") == "PREPAID_PENDING", {}
+        link = payment_link(shipment)
+        return shipment.get("payment_mode") == "PREPAID_PENDING", (
+            {"payment_link": link} if link else {})
     return shipment.get("opted_out") is True, {}
+
+
+LINK = re.compile(r"https://[^\s<>\"']+")
+
+
+def payment_link(shipment: dict) -> str | None:
+    """The link the TMS says it sent: the shipment field, else its timeline entry."""
+    values = [shipment.get("payment_link")] + [
+        e.get("detail") for e in shipment.get("timeline") or []
+        if e.get("event") == "PAYMENT_LINK_SENT"]
+    for value in values:
+        if value and (found := LINK.search(str(value))):
+            return found[0].rstrip(".,)}")
+    return None
 
 
 def stale_reason(action_type: str, shipment: dict) -> str | None:
@@ -150,7 +169,7 @@ class Executor:
             return  # already settled: the job just needs marking done
         client = self.client_for(action["tenant_id"])
         body = json.loads(self.crypto.decrypt(action["body"]))
-        deadline = time.monotonic() + CALL_BUDGET_SECONDS
+        deadline = time.monotonic() + job.get("budget", CALL_BUDGET_SECONDS)
         if action["state"] == "PENDING":
             if self._before_first_send(job, action, client, deadline):
                 self._send(job, action, client, body, deadline, resend=False)
@@ -327,7 +346,8 @@ class Executor:
         if not changed:
             raise LeaseLost
         add_event(conn, action["tenant_id"], action["case_id"], "action_state",
-                  {"action_id": str(action["id"]), "to": state, **(result or {})})
+                  {"action_id": str(action["id"]), "to": state,
+                   **{k: v for k, v in (result or {}).items() if k != "payment_link"}})
 
     def _needs_ops(self, conn, case, why):
         if case["state"] in cases.OPEN_STATES and case["state"] != "NEEDS_OPS":

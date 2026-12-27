@@ -2,3 +2,13 @@ line-length = 100
 target-version = "py312"
 [lint]
 select = ["E", "F", "I", "B", "UP"]
+
+[lint.per-file-ignores]
+# Customer sentences read better unwrapped.
+"app/templates.py" = ["E501"]
+"app/nlu.py" = ["E501"]
+"../scripts/live_smoke.py" = ["E501"]
+"evals/*.py" = ["E501"]
+# FastAPI declares dependencies as argument defaults.
+"app/api.py" = ["B008"]
+"app/console.py" = ["B008"]

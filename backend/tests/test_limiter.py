@@ -19,8 +19,9 @@ def test_urgent_work_keeps_headroom_and_the_window_stays_under_30():
     assert all(limiter.acquire("k", POLL, clock.now) for _ in range(CAPS[POLL]))
     assert not limiter.acquire("k", POLL, clock.now)
     assert not limiter.acquire("k", BACKFILL, clock.now)
-    assert all(limiter.acquire("k", CUSTOMER, clock.now)
-               for _ in range(CAPS[CUSTOMER] - CAPS[POLL]))
+    assert all(
+        limiter.acquire("k", CUSTOMER, clock.now) for _ in range(CAPS[CUSTOMER] - CAPS[POLL])
+    )
     assert not limiter.acquire("k", CUSTOMER, clock.now) and CAPS[CUSTOMER] < 30
     assert limiter.acquire("other-key", CUSTOMER, clock.now)
     start = clock.now

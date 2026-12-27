@@ -1,6 +1,7 @@
 """The only code that talks to the TMS. Logs method, path and status; never bodies or keys."""
 import logging
 import random
+import re
 import time
 from urllib.parse import quote
 
@@ -88,6 +89,8 @@ class TmsClient:
             else:
                 status = response.status_code
                 log.info("%s %s -> %s", method, path.split("?")[0], status)
+                if status >= 400 and status != 429:
+                    log.warning("%s %s error: %s", method, path.split("?")[0], _describe(response))
                 if status == 429:
                     self._limiter.penalize(self._limit_key, _retry_after(response))
                     reason = "429"
@@ -104,6 +107,16 @@ class TmsClient:
             if attempt < attempts:
                 self._sleep(min(0.5 * 2 ** (attempt - 1), 4) + random.uniform(0, 0.25))
         raise TmsUnavailable(reason, maybe_applied)
+
+
+def _describe(response) -> str:
+    """The TMS error code and message, shortened, with long numbers (phones, pins) masked."""
+    try:
+        error = response.json()["error"]
+        text = f"{error.get('code')}: {error.get('message')}"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        text = "no error object in the answer"
+    return re.sub(r"\d{5,}", "#", text)[:160]
 
 
 def _retry_after(response) -> float:

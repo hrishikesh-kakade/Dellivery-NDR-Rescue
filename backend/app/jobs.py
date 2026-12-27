@@ -38,6 +38,42 @@ def claim(db) -> dict | None:
             (LEASE_SECONDS,)).fetchone()
 
 
+def claim_action(db, action_id) -> dict | None:
+    """Claim one action's job. The caller decides when its retry delay has passed."""
+    with db.tx() as conn:
+        return conn.execute(
+            "UPDATE jobs SET status='leased', lease_generation=lease_generation+1,"
+            " attempts=attempts+1, lease_until=now() + make_interval(secs => %s)"
+            " WHERE id = (SELECT id FROM jobs WHERE action_id=%s AND type='run_action'"
+            "   AND (status='queued' OR (status='leased' AND lease_until < now()))"
+            "   FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *",
+            (LEASE_SECONDS, action_id)).fetchone()
+
+
+def action_due(db, action_id) -> float | None:
+    """Seconds until this action's job may run. None: someone holds it, or there is no job."""
+    with db.tx() as conn:
+        row = conn.execute(
+            "SELECT status, extract(epoch FROM run_at - now()) AS queued,"
+            " extract(epoch FROM lease_until - now()) AS leased FROM jobs"
+            " WHERE action_id=%s AND type='run_action'", (action_id,)).fetchone()
+    if row and row["status"] == "queued":
+        return max(float(row["queued"]), 0.0)
+    if row and row["status"] == "leased" and float(row["leased"]) < 0:
+        return 0.0
+    return None
+
+
+def claim_reconcile(db, action_id) -> dict | None:
+    """An operator asked for a re-check now."""
+    with db.tx() as conn:
+        return conn.execute(
+            "UPDATE jobs SET status='leased', lease_generation=lease_generation+1,"
+            " attempts=1, lease_until=now() + make_interval(secs => %s)"
+            " WHERE action_id=%s AND type='reconcile_action' AND (status<>'leased'"
+            " OR lease_until < now()) RETURNING *", (LEASE_SECONDS, action_id)).fetchone()
+
+
 def holds_lease(conn, job: dict) -> bool:
     """Locks the job row, so the answer stays true until the transaction ends."""
     return conn.execute(

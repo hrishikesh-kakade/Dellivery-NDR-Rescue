@@ -1,7 +1,7 @@
 # Architecture
 
-Status: approved. TMS integration (ingestion, executor, worker) is built (Phase 2); orchestrator,
-interpreter, playbooks, chat and console are not.
+Status: built. Migration 0002 adds `cases.draft` (encrypted partial answers), an addition to the
+approved schema. The LLM is an optional fallback, off by default.
 
 ## Components
 ```mermaid
@@ -187,3 +187,9 @@ The LLM choice (Phase 4) must also cost nothing.
 ## Dependency map
 Schema -> TMS client -> ingestion, executor, worker -> orchestrator -> playbooks, policy
 -> templates -> chat, eval hooks, console, metrics. The change table in CLAUDE.md 0A applies.
+
+## Conversation path (`agent.py`)
+store message -> STOP -> human control -> abuse -> rules (`nlu.py`) -> playbook -> policy
+(`policy.py`) -> proposal -> customer yes -> action + job -> `Worker.settle` (bounded, else
+UNKNOWN) -> reply from `templates.py` according to the action state.
+The eval hooks and the web chat call the same `Agent.handle`.

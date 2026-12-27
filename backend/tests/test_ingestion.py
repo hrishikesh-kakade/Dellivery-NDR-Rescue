@@ -9,8 +9,10 @@ from .conftest import make_settings
 
 
 def states(world):
-    return {r["ndr_id"]: (r["state"], r["close_reason"])
-            for r in world.sql("SELECT ndr_id, state, close_reason FROM cases")}
+    return {
+        r["ndr_id"]: (r["state"], r["close_reason"])
+        for r in world.sql("SELECT ndr_id, state, close_reason FROM cases")
+    }
 
 
 def test_duplicate_events_make_one_case(world):
@@ -53,15 +55,31 @@ def test_item_with_missing_fields_is_skipped(world):
 
 def test_no_plaintext_personal_data_or_keys_at_rest(world):
     case = world.case()
-    world.yes(case, world.propose(case, "address", {
-        "line1": "77 Secret Lane", "landmark": "Blue gate", "city": "Bengaluru",
-        "pincode": "560038"}))
+    world.yes(
+        case,
+        world.propose(
+            case,
+            "address",
+            {
+                "line1": "77 Secret Lane",
+                "landmark": "Blue gate",
+                "city": "Bengaluru",
+                "pincode": "560038",
+            },
+        ),
+    )
     world.drain()
     dump = ""
     for table in ("tenants", "cases", "actions", "jobs", "events"):
         dump += str(world.sql(f"SELECT t::text FROM {table} t"))
-    for secret in ("9876500001", "Test Person", "1 Test Street", "77 Secret Lane", "Blue gate",
-                   "test-tms-key"):
+    for secret in (
+        "9876500001",
+        "Test Person",
+        "1 Test Street",
+        "77 Secret Lane",
+        "Blue gate",
+        "test-tms-key",
+    ):
         assert secret not in dump
 
 
@@ -76,17 +94,22 @@ def test_job_cannot_point_at_another_tenants_case(world):
     case = world.case()
     other = store.ensure_tenant(world.db, world.s.crypto, "other-key")
     with pytest.raises(psycopg.errors.ForeignKeyViolation):
-        world.sql("INSERT INTO jobs (type, dedupe_key, tenant_id, case_id)"
-                  " VALUES ('x','x',%s,%s)", other, case["id"])
+        world.sql(
+            "INSERT INTO jobs (type, dedupe_key, tenant_id, case_id) VALUES ('x','x',%s,%s)",
+            other,
+            case["id"],
+        )
 
 
 def test_one_live_reattempt_per_awb(world):
     case = world.case()
     world.yes(case, world.propose(case))
     with pytest.raises(psycopg.errors.UniqueViolation):
-        world.sql("INSERT INTO actions (id, case_id, tenant_id, awb, proposal_id, type, body,"
-                  " body_hash, idempotency_key) SELECT gen_random_uuid(), case_id, tenant_id, awb,"
-                  " 'p2', type, body, 'other', 'k2' FROM actions")
+        world.sql(
+            "INSERT INTO actions (id, case_id, tenant_id, awb, proposal_id, type, body,"
+            " body_hash, idempotency_key) SELECT gen_random_uuid(), case_id, tenant_id, awb,"
+            " 'p2', type, body, 'other', 'k2' FROM actions"
+        )
 
 
 def test_operator_release_is_refused_while_unresolved(world):
@@ -105,8 +128,9 @@ def test_webhook_needs_the_secret_token_and_only_hints(world, tmp_path, caplog):
     with TestClient(app) as client:
         token = world.s.webhook_url(world.tenant).rsplit("/", 1)[1]
         assert client.post("/api/webhooks/tms/wrong").status_code == 404
-        assert client.post(f"/api/webhooks/tms/{token}",
-                           content=b"not even json").status_code == 202
+        assert (
+            client.post(f"/api/webhooks/tms/{token}", content=b"not even json").status_code == 202
+        )
     assert world.sql("SELECT 1 FROM cases") == []
 
 

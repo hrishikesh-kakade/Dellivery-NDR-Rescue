@@ -1,4 +1,5 @@
 """Sliding-window limiter, in memory (the app runs as one instance)."""
+
 import threading
 import time
 from collections import defaultdict, deque
@@ -29,8 +30,11 @@ class RateLimiter:
                 if blocked <= 0 and len(sent) < CAPS[priority]:
                     sent.append(now)
                     return True
-                full = sent[len(sent) - CAPS[priority]] + WINDOW - now \
-                    if len(sent) >= CAPS[priority] else 0
+                full = (
+                    sent[len(sent) - CAPS[priority]] + WINDOW - now
+                    if len(sent) >= CAPS[priority]
+                    else 0
+                )
                 wait = max(blocked, full, 0.05)
             if deadline is not None and now + wait > deadline:
                 return False

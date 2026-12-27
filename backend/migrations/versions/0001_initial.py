@@ -1,4 +1,5 @@
 """Initial schema (docs/architecture.md, approved at the end of Phase 1)."""
+
 from alembic import op
 
 revision = "0001"
@@ -6,8 +7,10 @@ down_revision = None
 branch_labels = None
 depends_on = None
 
-CASE_STATES = ("'NEW','AWAITING_CUSTOMER','AWAITING_CONFIRMATION','ACTION_PENDING',"
-               "'NEEDS_OPS','RESOLVED','CLOSED'")
+CASE_STATES = (
+    "'NEW','AWAITING_CUSTOMER','AWAITING_CONFIRMATION','ACTION_PENDING',"
+    "'NEEDS_OPS','RESOLVED','CLOSED'"
+)
 CLOSE_REASONS = "'opted_out','abuse','superseded','shipment_closed','ops_closed'"
 ACTION_STATES = "'PENDING','IN_FLIGHT','ACKNOWLEDGED','VERIFIED','FAILED','UNKNOWN'"
 ACTION_TYPES = "'reattempt','address','prepaid','rto','opt_out'"
@@ -146,7 +149,18 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    for table in ("settings", "operators", "chat_links", "brand_config", "opt_outs", "events",
-                  "jobs", "actions", "messages", "cases", "tenants"):
+    for table in (
+        "settings",
+        "operators",
+        "chat_links",
+        "brand_config",
+        "opt_outs",
+        "events",
+        "jobs",
+        "actions",
+        "messages",
+        "cases",
+        "tenants",
+    ):
         op.execute(f"DROP TABLE {table}")
     op.execute("DROP FUNCTION events_append_only")

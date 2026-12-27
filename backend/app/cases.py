@@ -11,7 +11,8 @@ TRANSITIONS = {
     "AWAITING_CONFIRMATION": {"ACTION_PENDING", "AWAITING_CUSTOMER", "NEEDS_OPS", "CLOSED"},
     "ACTION_PENDING": {"RESOLVED", "NEEDS_OPS", "CLOSED"},
     "NEEDS_OPS": {"AWAITING_CUSTOMER", "RESOLVED", "CLOSED"},
-    "RESOLVED": set(),
+    # Back again only for: delivery still to book after a payment switch, TEAM, or an operator.
+    "RESOLVED": {"AWAITING_CUSTOMER", "NEEDS_OPS", "CLOSED"},
     "CLOSED": set(),
 }
 
@@ -86,3 +87,24 @@ def resolve_by_operator(db, tenant_id, case_id, operator: str, note_code: str):
         if case["state"] != "NEEDS_OPS":
             raise NotAllowed("only a NEEDS_OPS case can be resolved by an operator")
         transition(conn, case, "RESOLVED", actor=f"operator:{operator}", note=note_code)
+
+
+def change_resolved(db, tenant_id, case_id, operator: str, to: str, note_code: str):
+    """Operator reopens (NEEDS_OPS, held by the operator) or closes a resolved case. The writes
+    already verified stay on record; nothing is sent to the TMS."""
+    if to not in ("NEEDS_OPS", "CLOSED"):
+        raise NotAllowed("a resolved case can only be reopened or closed")
+    if not operator or not note_code:
+        raise NotAllowed("operator and a note are required")
+    with db.tx() as conn:
+        case = lock_case(conn, tenant_id, case_id)
+        if case["state"] != "RESOLVED":
+            raise NotAllowed("only a RESOLVED case can be changed here")
+        if to == "NEEDS_OPS":
+            if conn.execute("SELECT 1 FROM cases WHERE tenant_id=%s AND awb=%s AND id<>%s AND"
+                            " (attempted_at > %s OR state NOT IN ('CLOSED','RESOLVED'))",
+                            (tenant_id, case["awb"], case_id, case["attempted_at"])).fetchone():
+                raise NotAllowed("a newer case exists for this shipment; work on that one")
+            conn.execute("UPDATE cases SET control_mode='human' WHERE id=%s", (case_id,))
+        transition(conn, case, to, actor=f"operator:{operator}", note=note_code,
+                   close_reason="ops_closed" if to == "CLOSED" else None)
